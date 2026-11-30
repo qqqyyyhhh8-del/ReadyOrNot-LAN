@@ -96,3 +96,6 @@ profile-*.lock
 *.swo
 *~
 Desktop.ini
+
+# Pinned redistributable dependency; provenance, source and SHA256 are kept alongside it.
+!/third_party/goldberg/steam_api64.dll

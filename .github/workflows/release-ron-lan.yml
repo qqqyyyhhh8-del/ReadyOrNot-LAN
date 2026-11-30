@@ -1,0 +1,188 @@
+name: Release Ready or Not LAN
+run-name: RoN LAN ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+
+on:
+  push:
+    tags:
+      - 'ron-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag, e.g. ron-v0.1.0-alpha.1'
+        required: true
+        default: 'ron-v0.1.0-alpha.1'
+        type: string
+      publish:
+        description: 'Publish a GitHub Release after build, tests and SHA256 checks'
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ron-release-${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
+      revision: ${{ steps.release.outputs.revision }}
+      publish: ${{ steps.release.outputs.publish }}
+      prerelease: ${{ steps.release.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Validate tag and source revision
+        id: release
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            tag="$GITHUB_REF_NAME"
+            publish=true
+          else
+            [[ "$GITHUB_REF" == refs/heads/dev ]] || { echo 'Dispatch from dev.' >&2; exit 1; }
+            tag="$INPUT_TAG"
+            publish="$INPUT_PUBLISH"
+          fi
+          [[ "$tag" =~ ^ron-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]] || {
+            echo 'Expected ron-vMAJOR.MINOR.PATCH[-prerelease].' >&2; exit 1;
+          }
+          revision="$(git rev-parse HEAD)"
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            [[ "$(git rev-parse "$tag^{commit}")" == "$revision" ]] || {
+              echo 'Existing tag points at a different commit.' >&2; exit 1;
+            }
+          fi
+          prerelease=false
+          [[ "${tag#ron-v}" != *-* ]] || prerelease=true
+          {
+            echo "tag=$tag"
+            echo "version=${tag#ron-v}"
+            echo "revision=$revision"
+            echo "publish=$publish"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+
+  windows:
+    name: Build, test and package Windows x64
+    needs: validate
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+      RELEASE_REVISION: ${{ needs.validate.outputs.revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.revision }}
+          fetch-depth: 0
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-python
+      - name: Configure SDK
+        run: >-
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_TESTING=ON -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          "-DEOSR_VERSION=$RELEASE_VERSION" "-DEOSR_BUILD_REVISION=$RELEASE_REVISION"
+      - name: Build and test SDK
+        run: |
+          cmake --build build --parallel 4
+          ctest --test-dir build --output-on-failure --timeout 120
+      - name: Build companion
+        run: |
+          cmake -S companion -B build-companion -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++
+          cmake --build build-companion --parallel 4
+      - name: Check for unexpected compiler runtime DLLs
+        run: |
+          set -euo pipefail
+          for file in build/EOSSDK-Win64-Shipping.dll build-companion/RoN_LAN_Companion.exe third_party/goldberg/steam_api64.dll; do
+            imports="$(llvm-objdump -p "$file")"
+            printf '%s\n' "$imports" | grep 'DLL Name:'
+            if printf '%s\n' "$imports" | grep -Ei 'DLL Name:.*(libc\+\+|libunwind|libgcc_s|libstdc\+\+|libwinpthread|clang_rt)'; then
+              echo "Unexpected compiler runtime dependency: $file" >&2
+              exit 1
+            fi
+          done
+      - name: Assemble ZIP archives and SHA256 manifests
+        shell: pwsh
+        run: >-
+          ./tools/package_ron_release.ps1
+          -Tag $env:RELEASE_TAG -Revision $env:RELEASE_REVISION
+          -OutputDir build/ron-release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ron-release-${{ needs.validate.outputs.tag }}
+          path: build/ron-release/*
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  publish:
+    name: Verify SHA256 and publish Release
+    needs: [validate, windows]
+    if: needs.validate.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+      RELEASE_REVISION: ${{ needs.validate.outputs.revision }}
+      PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ron-release-${{ needs.validate.outputs.tag }}
+          path: release
+      - name: Verify archives and checksum manifest
+        working-directory: release
+        run: sha256sum --check SHA256SUMS.txt
+      - name: Create draft, upload assets and publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          notes="$RUNNER_TEMP/ron-release-notes.md"
+          cat > "$notes" <<EOF
+          ## 适用版本限定
+          仅面向《严阵以待》默认公开版本，版本页面显示日期 **2026-10-14**。
+          其他分支、测试版和更新版本暂不保证兼容；此日期不是 Steam BuildID，也不代表已完成实机验证。
+
+          ## 下载与使用
+          Windows x64 ZIP 内含伴侣、EOS DLL 和 Goldberg steam_api64.dll，解压后运行 RoN_LAN_Companion.exe。
+          包内 GAME_COMPATIBILITY.md 和 README.zh-CN.md 说明适用范围及安装/还原方法。
+          对应源码另附 ZIP；Goldberg 的源码与许可也在 Windows ZIP 中随附。
+
+          ## SHA256 校验
+          同时下载 SHA256SUMS.txt，在下载目录执行 sha256sum -c SHA256SUMS.txt。
+          Windows PowerShell 可用 Get-FileHash -Algorithm SHA256 比对单个 ZIP；Windows ZIP 内另有逐文件校验清单。
+
+          Source commit: $RELEASE_REVISION
+          Automated build and tests do not replace real-game multiplayer/audio testing.
+          EOF
+          gh release create "$RELEASE_TAG" release/* --target "$RELEASE_REVISION" \
+            --title "Ready or Not LAN $RELEASE_TAG" --notes-file "$notes" \
+            --draft --prerelease="$PRERELEASE"
+          gh release edit "$RELEASE_TAG" --draft=false --prerelease="$PRERELEASE"

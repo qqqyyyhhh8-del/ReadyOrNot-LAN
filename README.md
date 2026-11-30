@@ -4,7 +4,7 @@
 >
 > **[中文说明 / 构建与使用](README.zh-CN.md)** · [修改声明](FORK_NOTES.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
 >
-> 当前为源码开发分支；实机联机与语音仍待验证。以下保留上游项目介绍。
+> **适用目标仅限默认公开版本，版本页面显示日期为 2026-10-14**；其他版本暂不保证兼容，实机联机与语音仍待验证。[版本限定声明](GAME_COMPATIBILITY.md)。Release 提供 Windows x64 ZIP（内含 `steam_api64.dll`）、对应源码 ZIP 与 SHA256 清单。以下保留上游项目介绍。
 
 <div align="center">
 

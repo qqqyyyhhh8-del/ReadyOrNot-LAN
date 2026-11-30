@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "upstream": "https://gitlab.com/Mr_Goldberg/goldberg_emulator",
+  "variant": "experimental Windows x64, distribution dated 2023-05-09",
+  "source_commit": "475342f0d8b2bd7eb0d93bd7cfdd61e3ae7cda24",
+  "upstream_ci_job": "4247811310",
+  "license": "LGPL-3.0",
+  "files": [
+    {
+      "name": "steam_api64.dll",
+      "sha256": "286f2ed575fb16bba9c451bdf5c8738b5aa6587ec7831830cfae1739c6347edd"
+    },
+    {
+      "name": "source.zip",
+      "sha256": "9c64b61532c8d6cc5b4275ccf2182268b64d71d9f7e207ad8365c5b29b055334"
+    }
+  ]
+}

@@ -14,8 +14,9 @@ This is a modified, unofficial version of [EOS-Reimagined](https://github.com/an
 - Add RTC / RTCAudio interfaces and integrate miniaudio and Opus for audio input/output and encoding.
 - Add the Windows companion source under `companion/`, including patch backup/restore, room discovery, direct-peer controls, and game launch actions.
 - Add RTC/direct-broker regression coverage, build integration, local-file ignore rules, and Chinese documentation.
+- Add Windows x64 ZIP releases, corresponding-source ZIPs, SHA256 manifests, and a pinned Goldberg experimental DLL with its matching source and LGPLv3 notices.
 
-See [README.zh-CN.md](README.zh-CN.md) for build instructions and the scope of verification. This source publication does not include game files, local player identities, or precompiled patch binaries.
+See [README.zh-CN.md](README.zh-CN.md) for build instructions and the scope of verification. The compatibility target is limited to the default public game branch whose version page displays 2026-10-14; see [GAME_COMPATIBILITY.md](GAME_COMPATIBILITY.md). Releases contain the built patch and companion plus the pinned third-party DLL; game files, original proprietary DLLs, and local player identities are excluded.
 
 ## Attribution
 
