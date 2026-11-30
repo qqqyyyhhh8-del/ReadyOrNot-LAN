@@ -492,6 +492,20 @@ void tracer::record_net(const std::string& event, const std::vector<trace_field>
     sink_.write(at, serialize_net(next_envelope(), event, fields));
 }
 
+void tracer::record_audio(const std::string& operation, i32 result) {
+    if (!enabled()) {
+        return;
+    }
+    std::vector<trace_field> fields;
+    fields.push_back(make_field(field_id::source, tv_enum(operation)));
+    const std::string reason = result == 0 ? "success" :
+        (result < 0 ? "error_" + std::to_string(-static_cast<i64>(result)) :
+                      "result_" + std::to_string(result));
+    fields.push_back(make_field(field_id::reason, tv_enum(reason)));
+    sink_.write(result == 0 ? trace_level::lifecycle : trace_level::errors,
+                serialize_meta(next_envelope(), "rtc_audio", fields));
+}
+
 void tracer::on_profile(const std::string& product_user_id) {
     if (!sink_.active()) {
         return;

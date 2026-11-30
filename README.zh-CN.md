@@ -88,6 +88,10 @@ cmake --build build-companion --parallel
 - 带 `-alpha`、`-beta` 等后缀的版本发布为预发布版。发布任务先复核附件 SHA256，再上传附件并公开 Release。
 - 本地打包需 PowerShell 7、已构建的两个产物及干净工作区：`pwsh -File tools/package_ron_release.ps1 -Tag ron-v0.1.0-alpha.1 -Revision "$(git rev-parse HEAD)"`。输出位于 `build/ron-release/`，已有非空输出目录不会被覆盖。
 
+## 语音无声排查
+
+语音修复分支的已确认问题、日志筛选和双机验证步骤见 [VOICE_DIAGNOSTICS.md](VOICE_DIAGNOSTICS.md)。
+
 ## 验证状态
 
 2026-11-30：Windows 本地 SDK 与伴侣构建通过，CTest **9/9** 通过，包括依赖测试、单元测试、C ABI 集成、追踪与双进程 mesh 测试。

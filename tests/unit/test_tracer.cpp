@@ -717,3 +717,31 @@ TEST_CASE("search records expose stage and counts without raw peer ids") {
     CHECK(trace.find(peer) == std::string::npos);
     t.stop();
 }
+TEST_CASE("audio device failures survive errors-only tracing without device names") {
+    tracer_fixture fx("audio-errors");
+    const std::string run = fx.make_run("audio-errors-run");
+    tracer t;
+    t.start(make_config(trace_level::errors, fx.sub("traces"), run));
+    REQUIRE(t.active());
+    t.record_audio("capture_init", -1);
+    t.record_audio("playback_start", 0);
+    t.stop();
+    const std::string trace = slurp(run + "/trace.jsonl");
+    CHECK(trace.find("\"event\":\"rtc_audio\"") != std::string::npos);
+    CHECK(trace.find("\"source\":\"capture_init\"") != std::string::npos);
+    CHECK(trace.find("\"reason\":\"error_1\"") != std::string::npos);
+    CHECK(trace.find("playback_start") == std::string::npos);
+}
+
+TEST_CASE("lifecycle tracing retains successful audio device startup") {
+    tracer_fixture fx("audio-lifecycle");
+    const std::string run = fx.make_run("audio-lifecycle-run");
+    tracer t;
+    t.start(make_config(trace_level::lifecycle, fx.sub("traces"), run));
+    REQUIRE(t.active());
+    t.record_audio("playback_start", 0);
+    t.stop();
+    const std::string trace = slurp(run + "/trace.jsonl");
+    CHECK(trace.find("\"source\":\"playback_start\"") != std::string::npos);
+    CHECK(trace.find("\"reason\":\"success\"") != std::string::npos);
+}

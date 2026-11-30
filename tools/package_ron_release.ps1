@@ -61,7 +61,7 @@ foreach ($directory in @($stage, (Join-Path $stage 'payload'), (Join-Path $stage
 Copy-Item -LiteralPath $sdk -Destination (Join-Path $stage 'payload/EOSSDK-Win64-Shipping.dll')
 Copy-Item -LiteralPath $companion -Destination (Join-Path $stage 'RoN_LAN_Companion.exe')
 Copy-Item -LiteralPath $goldberg -Destination (Join-Path $stage 'payload/steam_api64.dll')
-foreach ($name in @('README.md', 'README.zh-CN.md', 'GAME_COMPATIBILITY.md', 'LICENSE', 'FORK_NOTES.md', 'THIRD_PARTY_NOTICES.md')) {
+foreach ($name in @('README.md', 'README.zh-CN.md', 'GAME_COMPATIBILITY.md', 'VOICE_DIAGNOSTICS.md', 'LICENSE', 'FORK_NOTES.md', 'THIRD_PARTY_NOTICES.md')) {
     Copy-Item -LiteralPath (Join-Path $sourceRoot $name) -Destination (Join-Path $stage $name)
 }
 $licenseFiles = @{

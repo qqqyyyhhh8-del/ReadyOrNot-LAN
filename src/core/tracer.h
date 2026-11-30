@@ -107,6 +107,10 @@ public:
     void record_net(const std::string& event, const std::vector<trace_field>& fields,
                     bool failure = false);
 
+    // Audio backend operations use fixed operation labels and numeric native results, never PCM
+    // or device names. Failures remain visible at the default errors trace level.
+    void record_audio(const std::string& operation, i32 result);
+
     // trace_meta_source: the envelope for the sink's own run_start / rotate / shutdown records, sharing
     // this run's sequence counter and clock with everything else.
     trace_envelope next_envelope();

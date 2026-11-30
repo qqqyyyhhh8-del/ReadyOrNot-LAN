@@ -42,8 +42,9 @@ add_executable(unit_tests
     unit/test_friends.cpp
     unit/test_userinfo.cpp
     unit/test_rtc_direct_broker.cpp
+    unit/test_audio_thread.cpp
 )
-target_link_libraries(unit_tests PRIVATE eosr_core doctest)
+target_link_libraries(unit_tests PRIVATE eosr_core doctest miniaudio)
 
 # The identity tests write real profile keys. Pin them to an absolute path under the build tree so
 # they land there no matter which directory the binary is run from -- a relative path put generated

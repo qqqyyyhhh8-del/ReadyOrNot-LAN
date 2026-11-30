@@ -4,7 +4,6 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
-#include <thread>
 
 #include "miniaudio.h"
 #include "opus.h"
@@ -13,9 +12,12 @@
 #include "common/ids.h"
 #include "common/log.h"
 #include "core/callback_manager.h"
+#include "core/runtime.h"
 #include "core/settings.h"
+#include "core/tracer.h"
 #include "interfaces/connect.h"
 #include "net/message_router.h"
+#include "platform/audio_thread.h"
 
 namespace eosr {
 
@@ -24,6 +26,7 @@ namespace {
 const i32 kOpusBitrate = 28000;
 
 struct ma_audio_backend {
+    platform::audio_thread owner;
     ma_context context;
     bool context_inited;
     ma_device capture_device;
@@ -34,6 +37,14 @@ struct ma_audio_backend {
     ma_audio_backend()
         : context_inited(false), capture_running(false), playback_running(false) {}
 };
+
+void report_audio_result(const char* operation, ma_result result) {
+    global_tracer().record_audio(operation, result);
+    if (result != MA_SUCCESS) {
+        log_error(std::string("rtc: ") + operation + " failed (" + std::to_string(result) +
+                  "): " + ma_result_description(result));
+    }
+}
 
 void ma_capture_callback(ma_device* device, void* /*output*/, const void* input,
                          ma_uint32 frame_count) {
@@ -105,10 +116,8 @@ void sdk_rtc::emu_init() {
     }
 
     ma_audio_backend* ma = new ma_audio_backend();
-    // Do NOT call ma_context_init on the game's main thread! On Windows, miniaudio calls
-    // CoInitializeEx(COINIT_MULTITHREADED), which would poison UE5's STA main thread before
-    // OleInitialize/Slate initializes and cause an immediate startup exit. Initialize miniaudio
-    // lazily on a dedicated MTA helper thread instead.
+    // Keep context creation, enumeration, device control and context cleanup on one owner thread.
+    // Temporary helpers lose the COM apartment between calls; the game's UI must remain STA.
     ma_impl_ = ma;
     refresh_device_lists();
 
@@ -159,13 +168,12 @@ void sdk_rtc::emu_deinit() {
     }
     if (ma_impl_ != 0) {
         ma_audio_backend* ma = static_cast<ma_audio_backend*>(ma_impl_);
-        if (ma->context_inited) {
-            std::thread uninit_thr([ma]() {
+        ma->owner.run([ma]() {
+            if (ma->context_inited) {
                 ma_context_uninit(&ma->context);
-            });
-            uninit_thr.join();
-            ma->context_inited = false;
-        }
+                ma->context_inited = false;
+            }
+        });
         delete ma;
         ma_impl_ = 0;
     }
@@ -190,13 +198,11 @@ void sdk_rtc::refresh_device_lists() {
     std::vector<device_entry> found_out;
 
     if (hardware_audio_enabled_ && ma != 0) {
-        // Run miniaudio context init + WASAPI enumeration on a short-lived worker thread so we
-        // never touch COM apartment state on the game's main/UI thread.
-        std::thread enum_thr([ma, &found_in, &found_out]() {
+        ma->owner.run([ma, &found_in, &found_out]() {
             if (!ma->context_inited) {
-                if (ma_context_init(0, 0, 0, &ma->context) == MA_SUCCESS) {
-                    ma->context_inited = true;
-                }
+                const ma_result result = ma_context_init(0, 0, 0, &ma->context);
+                report_audio_result("context_init", result);
+                ma->context_inited = (result == MA_SUCCESS);
             }
             if (!ma->context_inited) {
                 return;
@@ -205,8 +211,10 @@ void sdk_rtc::refresh_device_lists() {
             ma_uint32 play_count = 0;
             ma_device_info* cap_infos = 0;
             ma_uint32 cap_count = 0;
-            if (ma_context_get_devices(&ma->context, &play_infos, &play_count, &cap_infos,
-                                       &cap_count) == MA_SUCCESS) {
+            const ma_result result = ma_context_get_devices(
+                &ma->context, &play_infos, &play_count, &cap_infos, &cap_count);
+            report_audio_result("enumerate_devices", result);
+            if (result == MA_SUCCESS) {
                 for (ma_uint32 i = 0; i < cap_count; i++) {
                     device_entry dev;
                     dev.native_id_bytes.assign(
@@ -231,7 +239,6 @@ void sdk_rtc::refresh_device_lists() {
                 }
             }
         });
-        enum_thr.join();
     }
 
     std::lock_guard<std::mutex> lock(audio_mutex_);
@@ -265,9 +272,9 @@ void sdk_rtc::ensure_audio_devices_running() {
     }
     bool need_capture = false;
     bool need_playback = false;
-    ma_device_id cap_id;
+    ma_device_id cap_id = {};
     bool have_cap_id = false;
-    ma_device_id play_id;
+    ma_device_id play_id = {};
     bool have_play_id = false;
     {
         std::lock_guard<std::mutex> lock(audio_mutex_);
@@ -308,14 +315,13 @@ void sdk_rtc::ensure_audio_devices_running() {
         return;
     }
 
-    // Start WASAPI devices from a helper thread to keep the caller thread's COM apartment intact.
     sdk_rtc* self = this;
-    std::thread start_thr([ma, self, need_capture, need_playback, cap_id, have_cap_id, play_id,
-                           have_play_id]() {
+    ma->owner.run([ma, self, need_capture, need_playback, cap_id, have_cap_id, play_id,
+                   have_play_id]() {
         if (!ma->context_inited) {
-            if (ma_context_init(0, 0, 0, &ma->context) == MA_SUCCESS) {
-                ma->context_inited = true;
-            }
+            const ma_result result = ma_context_init(0, 0, 0, &ma->context);
+            report_audio_result("context_init", result);
+            ma->context_inited = (result == MA_SUCCESS);
         }
         if (!ma->context_inited) {
             return;
@@ -331,8 +337,12 @@ void sdk_rtc::ensure_audio_devices_running() {
             if (have_cap_id) {
                 cfg.capture.pDeviceID = &cap_id;
             }
-            if (ma_device_init(&ma->context, &cfg, &ma->capture_device) == MA_SUCCESS) {
-                if (ma_device_start(&ma->capture_device) == MA_SUCCESS) {
+            const ma_result init_result = ma_device_init(&ma->context, &cfg, &ma->capture_device);
+            report_audio_result("capture_init", init_result);
+            if (init_result == MA_SUCCESS) {
+                const ma_result start_result = ma_device_start(&ma->capture_device);
+                report_audio_result("capture_start", start_result);
+                if (start_result == MA_SUCCESS) {
                     ma->capture_running = true;
                     log_info("rtc: audio capture device started (48kHz mono 10ms)");
                 } else {
@@ -351,8 +361,12 @@ void sdk_rtc::ensure_audio_devices_running() {
             if (have_play_id) {
                 cfg.playback.pDeviceID = &play_id;
             }
-            if (ma_device_init(&ma->context, &cfg, &ma->playback_device) == MA_SUCCESS) {
-                if (ma_device_start(&ma->playback_device) == MA_SUCCESS) {
+            const ma_result init_result = ma_device_init(&ma->context, &cfg, &ma->playback_device);
+            report_audio_result("playback_init", init_result);
+            if (init_result == MA_SUCCESS) {
+                const ma_result start_result = ma_device_start(&ma->playback_device);
+                report_audio_result("playback_start", start_result);
+                if (start_result == MA_SUCCESS) {
                     ma->playback_running = true;
                     log_info("rtc: audio playback device started (48kHz mono 10ms)");
                 } else {
@@ -361,15 +375,14 @@ void sdk_rtc::ensure_audio_devices_running() {
             }
         }
     });
-    start_thr.join();
 }
 
 void sdk_rtc::stop_audio_devices() {
     ma_audio_backend* ma = static_cast<ma_audio_backend*>(ma_impl_);
-    if (ma == 0 || (!ma->capture_running && !ma->playback_running)) {
+    if (ma == 0) {
         return;
     }
-    std::thread stop_thr([ma]() {
+    ma->owner.run([ma]() {
         if (ma->capture_running) {
             ma_device_uninit(&ma->capture_device);
             ma->capture_running = false;
@@ -379,7 +392,6 @@ void sdk_rtc::stop_audio_devices() {
             ma->playback_running = false;
         }
     });
-    stop_thr.join();
 }
 
 } // namespace eosr
