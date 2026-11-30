@@ -57,6 +57,12 @@ enum class message_type : u16 {
     lobby_member_update = 66,
     lobby_destroy = 67,
 
+    // RTC voice room control and encrypted audio datagrams.
+    rtc_room_join = 70,
+    rtc_room_leave = 71,
+    rtc_speaking_state = 72,
+    rtc_audio_frame = 73,
+
     // Discovery and peer lifecycle. net_advertise travels over UDP and is consumed by the
     // router itself; the peer_connected / peer_disconnected envelopes are synthesized by the
     // router and dispatched to the interfaces so they can track the roster.

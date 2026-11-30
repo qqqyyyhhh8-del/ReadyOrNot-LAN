@@ -125,6 +125,7 @@ void sdk_ui::emu_deinit() {
     callbacks_.unregister_callbacks(this);
     callbacks_.unregister_frame(this);
     pending_initial_delivery_.clear();
+    issued_event_ids_.clear();
     registered_ = false;
 }
 
@@ -314,14 +315,32 @@ EOS_EResult sdk_ui::set_display_preference(const EOS_UI_SetDisplayPreferenceOpti
     return EOS_EResult::EOS_Success;
 }
 
-// A UI event is minted when a player accepts a join from the overlay. Nothing produces one yet, so
-// no id a game hands us is one we issued. The external companion is what will start issuing them --
-// see wiki/developers/internals/companion-client.qmd -- and this is the call that will consume them.
+void sdk_ui::register_event_id(EOS_UI_EventId id) {
+    if (id == EOS_UI_EVENTID_INVALID) {
+        return;
+    }
+    issued_event_ids_.insert(id);
+    if (issued_event_ids_.size() > 128) {
+        issued_event_ids_.erase(issued_event_ids_.begin());
+    }
+}
+
+// A UI event is minted when the companion accepts a join and fires JoinLobbyAccepted or
+// JoinSessionAccepted. AcknowledgeEventId consumes one of those issued event ids and returns
+// EOS_NotFound for anything we never issued.
 EOS_EResult sdk_ui::acknowledge_event_id(const EOS_UI_AcknowledgeEventIdOptions* options) {
     if (options == 0 || !version_ok(options->ApiVersion, EOS_UI_ACKNOWLEDGEEVENTID_API_LATEST)) {
         return EOS_EResult::EOS_InvalidParameters;
     }
-    return EOS_EResult::EOS_NotFound;
+    if (options->UiEventId == EOS_UI_EVENTID_INVALID) {
+        return EOS_EResult::EOS_NotFound;
+    }
+    std::set<EOS_UI_EventId>::iterator it = issued_event_ids_.find(options->UiEventId);
+    if (it == issued_event_ids_.end()) {
+        return EOS_EResult::EOS_NotFound;
+    }
+    issued_event_ids_.erase(it);
+    return EOS_EResult::EOS_Success;
 }
 
 // These two are console integration points: the game routes its gamepad input and its frame through

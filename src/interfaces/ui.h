@@ -1,6 +1,7 @@
 #ifndef EOSR_INTERFACES_UI_H
 #define EOSR_INTERFACES_UI_H
 
+#include <set>
 #include <vector>
 
 #include "eos_common.h"
@@ -78,6 +79,7 @@ public:
     EOS_UI_ENotificationLocation notification_location() const { return notification_location_; }
 
     EOS_EResult acknowledge_event_id(const EOS_UI_AcknowledgeEventIdOptions* options);
+    void register_event_id(EOS_UI_EventId id);
     EOS_EResult report_input_state(const EOS_UI_ReportInputStateOptions* options);
     EOS_EResult pre_present(const EOS_UI_PrePresentOptions* options);
 
@@ -125,6 +127,7 @@ private:
     // itself, not as an independent completion -- so if the game removes the notification before the
     // tick, the owed call is cancelled with it rather than firing through freed client data.
     std::vector<EOS_NotificationId> pending_initial_delivery_;
+    std::set<EOS_UI_EventId> issued_event_ids_;
 };
 
 } // namespace eosr

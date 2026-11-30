@@ -60,6 +60,20 @@ void stub_complete(void* client_data, completion_delegate delegate, std::size_t 
     callbacks->add_callback(&owner(), std::move(result));
 }
 
+void stub_complete_success(void* client_data, completion_delegate delegate, std::size_t info_size) {
+    callback_manager* callbacks = engine();
+    if (callbacks == 0 || delegate == 0 || info_size < sizeof(callback_info_head)) {
+        return;
+    }
+    std::unique_ptr<frame_result> result(new frame_result());
+    void* payload = result->create_callback(0, info_size, delegate);
+    callback_info_head* head = static_cast<callback_info_head*>(payload);
+    head->ResultCode = EOS_EResult::EOS_Success;
+    head->ClientData = client_data;
+    result->set_done(true);
+    callbacks->add_callback(&owner(), std::move(result));
+}
+
 EOS_NotificationId stub_add_notification(void* client_data, completion_delegate delegate,
                                          std::size_t info_size, const char* event) {
     callback_manager* callbacks = engine();

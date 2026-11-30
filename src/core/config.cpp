@@ -615,11 +615,84 @@ resolved_config resolve_config(const config_source& source, const config_default
     }
 
     resolve_flag(source, "EOSR_ENABLE_LAN", "enable_lan", diagnostics, config.enable_lan);
+    resolve_flag(source, "EOSR_CONTROL_BROKER", "enable_control_broker", diagnostics,
+                 config.enable_control_broker);
     const char* overlay_source =
         resolve_flag(source, "EOSR_ENABLE_OVERLAY", "enable_overlay", diagnostics,
                      config.enable_overlay);
     const char* dlcs_source =
         resolve_flag(source, "EOSR_UNLOCK_DLCS", "unlock_dlcs", diagnostics, config.unlock_dlcs);
+
+    // mesh_port: optional fixed TCP mesh listener port (0 = ephemeral).
+    {
+        i64 port_val = 0;
+        bool have = false;
+        if (env_value(source, "EOSR_MESH_PORT", raw)) {
+            if (parse_int(raw, port_val) && port_val >= 0 && port_val <= max_port) {
+                have = true;
+            } else {
+                add_diag(diagnostics, "mesh_port", "environment", "invalid port", "ignored");
+            }
+        }
+        if (!have) {
+            const lookup found = source.file_int("mesh_port", port_val);
+            if (found == lookup::ok) {
+                if (port_val >= 0 && port_val <= max_port) {
+                    have = true;
+                } else {
+                    add_diag(diagnostics, "mesh_port", "file", "invalid port", "ignored");
+                }
+            } else if (found == lookup::wrong_type) {
+                add_diag(diagnostics, "mesh_port", "file", "wrong type", "ignored");
+            }
+        }
+        if (have) {
+            config.mesh_port = static_cast<u16>(port_val);
+        }
+    }
+
+    // direct_peers: comma-separated env list or JSON string array of "ip[:port]".
+    {
+        bool have = false;
+        if (env_value(source, "EOSR_DIRECT_PEERS", raw)) {
+            std::size_t start = 0;
+            while (start <= raw.size()) {
+                std::size_t comma = raw.find(',', start);
+                if (comma == std::string::npos) {
+                    comma = raw.size();
+                }
+                std::size_t a = start;
+                std::size_t b = comma;
+                while (a < b && (raw[a] == ' ' || raw[a] == '\t')) {
+                    a++;
+                }
+                while (b > a && (raw[b - 1] == ' ' || raw[b - 1] == '\t')) {
+                    b--;
+                }
+                if (b > a) {
+                    config.direct_peers.push_back(raw.substr(a, b - a));
+                }
+                if (comma == raw.size()) {
+                    break;
+                }
+                start = comma + 1;
+            }
+            have = true;
+        }
+        if (!have) {
+            std::vector<std::string> peers;
+            const lookup found = source.file_string_array("direct_peers", peers);
+            if (found == lookup::ok) {
+                for (std::size_t i = 0; i < peers.size(); i++) {
+                    if (!peers[i].empty() && !has_nul(peers[i])) {
+                        config.direct_peers.push_back(peers[i]);
+                    }
+                }
+            } else if (found == lookup::wrong_type) {
+                add_diag(diagnostics, "direct_peers", "file", "wrong type", "ignored");
+            }
+        }
+    }
 
     // Options we accept so an ecosystem config loads, but cannot honour. Identity is derived from the
     // profile key and recomputed by every peer from the key the handshake proves (wiki/developers/internals/adr/0001), so an

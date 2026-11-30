@@ -24,6 +24,7 @@ class sdk_settings;
 class callback_manager;
 class message_router;
 class sdk_connect;
+class sdk_ui;
 
 // The Sessions interface: how a game is advertised and found. A host describes a session and
 // leaves it sitting there; a searcher asks every peer what it has, and the hosts answer out of
@@ -40,6 +41,7 @@ public:
 
     void emu_init();
     void emu_deinit();
+    void set_ui(sdk_ui* ui) { ui_ = ui; }
 
     // --- Sessions ---
     EOS_EResult create_session_modification(const EOS_Sessions_CreateSessionModificationOptions* options,
@@ -129,6 +131,16 @@ public:
     void remove_notification(EOS_NotificationId id);
     void queue_stub_result(void* client_data, completion_delegate delegate, std::size_t info_size);
 
+    // Companion / local control broker hooks: discover remote sessions and trigger native
+    // JoinSessionAccepted notifications backed by a real UiEventId -> SessionDetails store.
+    void trigger_companion_search();
+    std::vector<session_infos> companion_discovered_sessions() const;
+    bool trigger_join_session_accepted(const session_infos& target);
+    EOS_NotificationId add_notify_join_session_accepted(
+        void* client_data, EOS_Sessions_OnJoinSessionAcceptedCallback delegate);
+    EOS_EResult copy_session_handle_by_ui_event_id(
+        const EOS_Sessions_CopySessionHandleByUiEventIdOptions* options, EOS_HSessionDetails* out);
+
     // --- i_run_callback ---
     bool cb_run_frame();
     bool run_callbacks(frame_result& result);
@@ -212,6 +224,10 @@ private:
     std::map<frame_result*, pending_join> pending_joins_;
 
     u64 next_search_id_;
+    u64 next_ui_event_id_;
+    sdk_ui* ui_;
+    std::map<std::string, session_infos> companion_sessions_;
+    std::map<EOS_UI_EventId, session_infos> ui_event_sessions_;
     bool registered_;
 };
 

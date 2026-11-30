@@ -1,0 +1,6 @@
+add_library(miniaudio STATIC miniaudio_impl.c)
+target_include_directories(miniaudio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+set_target_properties(miniaudio PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(WIN32)
+    target_link_libraries(miniaudio PUBLIC ole32)
+endif()

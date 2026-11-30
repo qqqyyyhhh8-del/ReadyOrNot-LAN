@@ -87,6 +87,40 @@ public:
     // begin with { EOS_EResult ResultCode; void* ClientData; }, which is all we fill.
     void queue_stub_result(void* client_data, completion_delegate delegate, std::size_t info_size);
 
+    // Local Device ID, external account mappings, and ID token helpers required by RedpointEOS
+    // and UE5 games running offline/LAN.
+    void create_device_id(const EOS_Connect_CreateDeviceIdOptions* options, void* client_data,
+                          EOS_Connect_OnCreateDeviceIdCallback delegate);
+    void delete_device_id(const EOS_Connect_DeleteDeviceIdOptions* options, void* client_data,
+                          EOS_Connect_OnDeleteDeviceIdCallback delegate);
+    void create_user(const EOS_Connect_CreateUserOptions* options, void* client_data,
+                     EOS_Connect_OnCreateUserCallback delegate);
+    void query_external_account_mappings(
+        const EOS_Connect_QueryExternalAccountMappingsOptions* options, void* client_data,
+        EOS_Connect_OnQueryExternalAccountMappingsCallback delegate);
+    EOS_ProductUserId get_external_account_mapping(
+        const EOS_Connect_GetExternalAccountMappingsOptions* options) const;
+    u32 get_product_user_external_account_count(
+        const EOS_Connect_GetProductUserExternalAccountCountOptions* options) const;
+    EOS_EResult copy_product_user_info(
+        const EOS_Connect_CopyProductUserInfoOptions* options,
+        EOS_Connect_ExternalAccountInfo** out_info) const;
+    EOS_EResult copy_product_user_external_account_by_index(
+        const EOS_Connect_CopyProductUserExternalAccountByIndexOptions* options,
+        EOS_Connect_ExternalAccountInfo** out_info) const;
+    EOS_EResult copy_product_user_external_account_by_account_type(
+        const EOS_Connect_CopyProductUserExternalAccountByAccountTypeOptions* options,
+        EOS_Connect_ExternalAccountInfo** out_info) const;
+    EOS_EResult copy_product_user_external_account_by_account_id(
+        const EOS_Connect_CopyProductUserExternalAccountByAccountIdOptions* options,
+        EOS_Connect_ExternalAccountInfo** out_info) const;
+    static void release_external_account_info(EOS_Connect_ExternalAccountInfo* info);
+    EOS_EResult copy_id_token(const EOS_Connect_CopyIdTokenOptions* options,
+                              EOS_Connect_IdToken** out_token) const;
+    static void release_id_token(EOS_Connect_IdToken* token);
+    void verify_id_token(const EOS_Connect_VerifyIdTokenOptions* options, void* client_data,
+                         EOS_Connect_OnVerifyIdTokenCallback delegate);
+
     // --- i_run_callback ---
     bool cb_run_frame();
     bool run_callbacks(frame_result& result);

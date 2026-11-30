@@ -71,6 +71,10 @@ public:
     bool set_broadcast(bool enabled);
     bool set_reuseaddr(bool enabled);
 
+    // Check progress of an in-flight non-blocking TCP connect().
+    // Returns: 1 = connected, 0 = still in progress, -1 = failed.
+    int poll_connect();
+
     std::size_t bytes_available();
     bool local_endpoint(endpoint& out);
 

@@ -24,11 +24,21 @@ namespace eosr {
 struct net_config {
     u16 discovery_port_first;
     u16 discovery_port_last;
+    // Fixed TCP mesh listening port (0 = ephemeral OS-assigned port).
+    u16 mesh_port;
     // Where advertisements are sent. Empty means "ask the platform for every broadcast address".
     std::vector<u32> broadcast_addresses;
+    // When true, disables LAN broadcast advertisements (used for direct-only / isolated tests).
+    bool disable_broadcast;
+    // Initial direct peers in "ip[:port]" format.
+    std::vector<std::string> direct_peers;
 
     net_config();
 };
+
+// Parse an IPv4 string ("a.b.c.d" or "a.b.c.d:port") into host-order ip and optional port (0 if omitted).
+bool parse_direct_peer_spec(const std::string& spec, u32& out_ip, u16& out_port);
+std::string format_ipv4(u32 ip);
 
 // Moves envelopes between this instance and its peers, and hands each decoded envelope to the
 // interface that registered for its type.
@@ -91,6 +101,21 @@ public:
     // exists between meeting a peer and its first sealed advertisement. The caller falls back to the
     // mesh, so the packet still arrives; it is only its unreliability that is briefly unavailable.
     bool send_datagram(const std::string& peer_id, const std::vector<u8>& payload);
+
+    // Send a sealed unreliable voice datagram (EOS_RTC audio) to a specific authenticated peer.
+    // Thread-safe enough to be called via message_router::send_rtc_datagram from the tick thread,
+    // or queued into message_router from the audio capture thread.
+    bool send_rtc_datagram(const std::string& peer_id, const std::vector<u8>& payload);
+
+    // Actual bound TCP mesh listening port and UDP discovery port (0 when not running).
+    u16 mesh_port() const { return mesh_port_; }
+    u16 discovery_port() const { return discovery_port_; }
+
+    // Manage explicit IP / IP:port direct peers (for cross-subnet, VPN, or broadcast-blocked LANs).
+    // Returns false if `spec` is not a valid IPv4 or IPv4:port string.
+    bool add_direct_peer(const std::string& spec);
+    bool remove_direct_peer(const std::string& spec);
+    std::vector<std::string> direct_peers() const;
 
     // The product user ids of every authenticated peer in the mesh.
     std::vector<std::string> peer_ids() const;
@@ -203,8 +228,12 @@ private:
     // A peer's sealed advertisement is where we learn its datagram port.
     void learn_datagram_port(const std::string& peer_id, const net_envelope& msg);
     // Take one sealed datagram apart: find whose key it is tagged for, open it, and deliver it as
-    // the same p2p_data envelope the mesh would have carried.
-    void handle_datagram(const u8* data, std::size_t len);
+    // either p2p_data or rtc_audio_frame depending on `kind`.
+    void handle_datagram(u8 kind, const u8* data, std::size_t len);
+    bool send_sealed_datagram(u8 kind, const std::string& peer_id, const std::vector<u8>& payload);
+    void poll_direct_peers();
+    bool start_direct_dial(const platform::endpoint& addr);
+    bool is_peer_at_ip(u32 ip) const;
     // Whether an inbound frame from a meshed peer is one we should deliver: not for a different
     // game, and not addressed to a peer other than us.
     bool accept_inbound(const net_envelope& msg) const;
@@ -249,10 +278,17 @@ private:
     platform::socket self_recv_;
     std::vector<u8> self_buffer_;
 
+    struct direct_peer_entry {
+        std::string spec;
+        platform::endpoint target; // port == 0 means unicast discovery only
+        std::chrono::steady_clock::time_point last_attempt;
+    };
+
     // Peers are keyed by product user id. A peer is only ever in the mesh once.
     std::map<std::string, peer> peers_;
     std::vector<handshaking_peer> handshaking_;
     std::map<std::string, dialing_peer> dialing_;
+    std::vector<direct_peer_entry> direct_peers_;
     std::chrono::steady_clock::time_point last_advertise_;
 
     // Listeners are non-owning and must unregister before they are destroyed.

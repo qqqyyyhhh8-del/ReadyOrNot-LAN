@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(eos_reimagined CXX)
+project(eos_reimagined C CXX)
 
 # C++11, strictly. No compiler extensions.
 set(CMAKE_CXX_STANDARD 11)
@@ -17,6 +17,17 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/compiler_warnings.cmake)
 # Vendored, audited crypto primitives (X25519, ChaCha20-Poly1305) for the authenticated mesh. Built
 # in its own target so project warnings do not apply to third-party source. See wiki/developers/internals/adr/0001.
 add_subdirectory(third_party/monocypher)
+
+# Vendored miniaudio (WASAPI/cross-platform audio I/O) and Opus (low-latency voice codec) for EOS_RTC.
+add_subdirectory(third_party/miniaudio)
+set(OPUS_BUILD_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)
+set(OPUS_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+set(OPUS_ENABLE_FLOAT_API ON CACHE BOOL "" FORCE)
+add_subdirectory(third_party/opus)
+set_target_properties(opus PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # A precise, artifact-specific build id for the trace and runtime.json metadata: a base version plus
 # the git revision (with a -dirty marker) when the tree is a working checkout, so two alpha traces can
@@ -64,6 +75,7 @@ add_library(eosr_core STATIC
     src/core/identity.cpp
     src/core/settings.cpp
     src/core/client.cpp
+    src/core/control_broker.cpp
     src/core/platform.cpp
     src/core/runtime.cpp
     src/core/stub_completion.cpp
@@ -77,6 +89,8 @@ add_library(eosr_core STATIC
     src/interfaces/integratedplatform.cpp
     src/interfaces/friends.cpp
     src/interfaces/userinfo.cpp
+    src/interfaces/rtc.cpp
+    src/interfaces/rtc_audio.cpp
     src/net/wire.cpp
     src/net/secure_channel.cpp
     src/net/peer_channel.cpp
@@ -93,7 +107,7 @@ target_compile_definitions(eosr_core PRIVATE "EOSR_BUILD_ID=\"${EOSR_BUILD_ID}\"
 
 # The crypto wrapper (src/common/crypto.cpp) is the only place the Monocypher API is used; link it
 # privately so the vendor header does not leak to the core's own consumers.
-target_link_libraries(eosr_core PRIVATE monocypher)
+target_link_libraries(eosr_core PRIVATE monocypher miniaudio opus)
 
 # All OS-specific code lives behind src/platform/; select the right implementation here.
 if(WIN32)
@@ -145,6 +159,7 @@ add_library(eos_shared SHARED
     src/flat/eos_integratedplatform_flat.cpp
     src/flat/eos_friends_flat.cpp
     src/flat/eos_userinfo_flat.cpp
+    src/flat/eos_rtc_flat.cpp
     src/flat/eos_stubs_flat.cpp
 )
 target_link_libraries(eos_shared PRIVATE eosr_core)
@@ -155,6 +170,11 @@ set_target_properties(eos_shared PROPERTIES
 if(WIN32)
     set_target_properties(eos_shared PROPERTIES
         OUTPUT_NAME "EOSSDK-Win64-Shipping" PREFIX "" SUFFIX ".dll")
+    if(MINGW)
+        # Statically link C++/unwind runtime so EOSSDK-Win64-Shipping.dll is completely
+        # self-contained and never requires libc++.dll / libunwind.dll in the game folder.
+        target_link_options(eos_shared PRIVATE -static-libgcc -static-libstdc++ -static)
+    endif()
 else()
     set_target_properties(eos_shared PROPERTIES
         OUTPUT_NAME "EOSSDK-Linux-Shipping" PREFIX "lib" SUFFIX ".so")

@@ -78,6 +78,9 @@ struct resolved_config {
     bool enable_lan = true;                // false runs the platform with no peer network at all
     bool enable_overlay = false;           // accepted; we have no overlay to show (see docs)
     bool unlock_dlcs = false;              // accepted; we have no Ecom interface yet (see docs)
+    u16 mesh_port = 0;                     // fixed TCP mesh port (0 = ephemeral)
+    std::vector<std::string> direct_peers; // explicit "ip[:port]" direct peer targets
+    bool enable_control_broker = true;     // local 127.0.0.1 control channel for companion
 
     // One entry per field that was rejected, clamped, or truncated -- what resolution did and why.
     std::vector<config_diagnostic> diagnostics;
@@ -100,6 +103,11 @@ public:
     virtual lookup file_int(const std::string& key, i64& out) const = 0;
     virtual lookup file_int_pair(const std::string& key, i64& first, i64& second) const = 0;
     virtual lookup file_bool(const std::string& key, bool& out) const = 0;
+    virtual lookup file_string_array(const std::string& key, std::vector<std::string>& out) const {
+        (void)key;
+        (void)out;
+        return lookup::missing;
+    }
 };
 
 // The non-config inputs resolution needs: the platform's already-resolved data directory (which is

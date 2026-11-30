@@ -19,6 +19,8 @@ sdk_platform::sdk_platform()
       integrated_platform_(cb_manager_),
       friends_(settings_, cb_manager_, network_),
       userinfo_(settings_, cb_manager_, network_, connect_),
+      rtc_(settings_, cb_manager_, network_, connect_),
+      broker_(settings_, network_, connect_, lobby_, sessions_, rtc_),
       have_run_config_(false),
       // A game that never says otherwise is in the foreground with a working network, which is the
       // only state an emulator running beside it could be in.
@@ -78,6 +80,8 @@ bool sdk_platform::create(const EOS_Platform_Options* options) {
         net_config net;
         net.discovery_port_first = run_config_.discovery_ports.first;
         net.discovery_port_last = run_config_.discovery_ports.last;
+        net.mesh_port = run_config_.mesh_port;
+        net.direct_peers = run_config_.direct_peers;
         network_.set_config(net);
     }
     // enable_lan false is the one way to run with no peer network at all: everything local keeps
@@ -110,13 +114,20 @@ bool sdk_platform::create(const EOS_Platform_Options* options) {
     connect_.emu_init();
     auth_.emu_init();
     p2p_.emu_init();
+    sessions_.set_ui(&ui_);
     sessions_.emu_init();
     presence_.emu_init();
+    lobby_.set_rtc(&rtc_);
+    lobby_.set_ui(&ui_);
     lobby_.emu_init();
     ui_.emu_init();
     integrated_platform_.emu_init();
     friends_.emu_init();
     userinfo_.emu_init();
+    rtc_.emu_init();
+    if (!have_run_config_ || run_config_.enable_control_broker) {
+        broker_.start();
+    }
     created_ = true;
     log_info("platform created for product '" + settings_.product_id() + "'");
     return true;
@@ -129,11 +140,14 @@ void sdk_platform::release() {
     // Unregister the interfaces before clearing the engine, then discard any queued callbacks
     // and registrations so a platform created after this one never inherits stale async state
     // or fires through a destroyed owner.
+    broker_.stop();
+    rtc_.emu_deinit();
     connect_.emu_deinit();
     auth_.emu_deinit();
     p2p_.emu_deinit();
     sessions_.emu_deinit();
     presence_.emu_deinit();
+    lobby_.set_rtc(0);
     lobby_.emu_deinit();
     ui_.emu_deinit();
     integrated_platform_.emu_deinit();
@@ -154,6 +168,7 @@ void sdk_platform::tick() {
     // callback, then run housekeeping frames and deliver every matured game callback. The
     // precise frame/network interleave is revisited when the RX path lands.
     network_.cb_run_frame();
+    broker_.tick();
     cb_manager_.tick();
 }
 
@@ -216,6 +231,9 @@ void* sdk_platform::interface_handle(interface_id id) {
     }
     if (id == if_userinfo) {
         return &userinfo_;
+    }
+    if (id == if_rtc) {
+        return &rtc_;
     }
     return &interfaces_[id];
 }

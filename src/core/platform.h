@@ -5,6 +5,7 @@
 
 #include "core/callback_manager.h"
 #include "core/config.h"
+#include "core/control_broker.h"
 #include "core/settings.h"
 #include "interfaces/auth.h"
 #include "interfaces/connect.h"
@@ -14,6 +15,7 @@
 #include "interfaces/ui.h"
 #include "interfaces/p2p.h"
 #include "interfaces/presence.h"
+#include "interfaces/rtc.h"
 #include "interfaces/sessions.h"
 #include "interfaces/userinfo.h"
 #include "net/message_router.h"
@@ -114,6 +116,8 @@ public:
     sdk_integrated_platform& integrated_platform() { return integrated_platform_; }
     sdk_friends& friends() { return friends_; }
     sdk_userinfo& userinfo() { return userinfo_; }
+    sdk_rtc& rtc() { return rtc_; }
+    control_broker& broker() { return broker_; }
 
 private:
     sdk_settings settings_;
@@ -133,6 +137,8 @@ private:
     // peer's name through Connect's roster.
     sdk_friends friends_;
     sdk_userinfo userinfo_;
+    sdk_rtc rtc_;
+    control_broker broker_;
     stub_interface interfaces_[if_count];
     resolved_config run_config_;
     bool have_run_config_;

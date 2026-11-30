@@ -660,16 +660,22 @@ EOS_DECLARE_FUNC(EOS_EResult) EOS_Sessions_CopySessionHandleByInviteId(EOS_HSess
 
 EOS_DECLARE_FUNC(EOS_EResult) EOS_Sessions_CopySessionHandleByUiEventId(EOS_HSessions Handle, const EOS_Sessions_CopySessionHandleByUiEventIdOptions* Options,
                                                                         EOS_HSessionDetails* OutSessionHandle) {
-    eosr::trace_scope eosr_trace(eosr::global_tracer(),
+    eosr::tracer& trace = eosr::global_tracer();
+    eosr::trace_scope eosr_trace(trace,
                                  "EOS_Sessions_CopySessionHandleByUiEventId",
                                  api_version(Options), eosr::call_mode::sync);
+    eosr::sdk_sessions* sessions = checked_sessions(Handle);
     if (OutSessionHandle != 0) {
         *OutSessionHandle = 0;
     }
+    if (sessions == 0) {
+        return eosr::traced_result(eosr_trace, EOS_EResult::EOS_InvalidParameters);
+    }
     const EOS_EResult result =
-        (checked_sessions(Handle) != 0 && Options != 0 && OutSessionHandle != 0)
-            ? EOS_EResult::EOS_NotFound : EOS_EResult::EOS_InvalidParameters;
-    return eosr::traced_result(eosr_trace, result);
+        sessions->copy_session_handle_by_ui_event_id(Options, OutSessionHandle);
+    return traced_out_result(eosr_trace, trace, result,
+                             OutSessionHandle != 0 ? *OutSessionHandle : 0,
+                             eosr::field_id::session, eosr::label_kind::session);
 }
 
 EOS_DECLARE_FUNC(EOS_EResult) EOS_Sessions_CopySessionHandleForPresence(EOS_HSessions Handle, const EOS_Sessions_CopySessionHandleForPresenceOptions* Options,
@@ -766,9 +772,10 @@ EOS_DECLARE_FUNC(EOS_NotificationId) EOS_Sessions_AddNotifyJoinSessionAccepted(E
     eosr::trace_scope eosr_trace(eosr::global_tracer(),
                                  "EOS_Sessions_AddNotifyJoinSessionAccepted",
                                  api_version(Options), eosr::call_mode::sync);
-    const EOS_NotificationId result = stub_notify(
-        Handle, ClientData, Handler, sizeof(EOS_Sessions_JoinSessionAcceptedCallbackInfo),
-        "JoinSessionAccepted");
+    eosr::sdk_sessions* sessions = checked_sessions(Handle);
+    const EOS_NotificationId result =
+        (sessions != 0) ? sessions->add_notify_join_session_accepted(ClientData, Handler)
+                        : EOS_INVALID_NOTIFICATIONID;
     return eosr::traced_notification(eosr_trace, result);
 }
 

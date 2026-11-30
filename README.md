@@ -1,3 +1,11 @@
+> **Ready or Not 局域网联机分支（非官方）** — 修改日期：2026-11-30。
+>
+> 本分支基于 [EOS-Reimagined](https://github.com/anishgoyal1108/EOS-Reimagined)，保留上游历史与 GPLv3 许可，增加 Windows 联机伴侣、IP 直连与 RTC 音频支持。
+>
+> **[中文说明 / 构建与使用](README.zh-CN.md)** · [修改声明](FORK_NOTES.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
+>
+> 当前为源码开发分支；实机联机与语音仍待验证。以下保留上游项目介绍。
+
 <div align="center">
 
 # EOS Reimagined

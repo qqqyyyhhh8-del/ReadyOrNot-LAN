@@ -24,6 +24,8 @@ class sdk_settings;
 class callback_manager;
 class message_router;
 class sdk_connect;
+class sdk_rtc;
+class sdk_ui;
 
 // The Lobby interface: persistent, owner-run groups a player joins and stays in, with a member list
 // and per-member attributes. Structurally the Sessions interface plus members and an owner who has
@@ -41,6 +43,18 @@ public:
 
     void emu_init();
     void emu_deinit();
+    void set_rtc(sdk_rtc* rtc) { rtc_ = rtc; }
+    void set_ui(sdk_ui* ui) { ui_ = ui; }
+
+    // Companion / local control broker hooks: discover remote lobbies and trigger native
+    // JoinLobbyAccepted notifications backed by a real UiEventId -> LobbyDetails store.
+    void trigger_companion_search();
+    std::vector<lobby_infos> companion_discovered_lobbies() const;
+    bool trigger_join_lobby_accepted(const lobby_infos& target);
+    EOS_NotificationId add_notify_join_lobby_accepted(
+        void* client_data, EOS_Lobby_OnJoinLobbyAcceptedCallback delegate);
+    EOS_EResult copy_lobby_details_handle_by_ui_event_id(
+        const EOS_Lobby_CopyLobbyDetailsHandleByUiEventIdOptions* options, EOS_HLobbyDetails* out);
 
     // --- Lobby ---
     void create_lobby(const EOS_Lobby_CreateLobbyOptions* options, void* client_data,
@@ -228,6 +242,11 @@ private:
     std::map<frame_result*, pending_join> pending_joins_;
 
     u64 next_search_id_;
+    u64 next_ui_event_id_;
+    sdk_rtc* rtc_;
+    sdk_ui* ui_;
+    std::map<std::string, lobby_infos> companion_lobbies_;
+    std::map<EOS_UI_EventId, lobby_infos> ui_event_lobbies_;
     bool registered_;
 };
 

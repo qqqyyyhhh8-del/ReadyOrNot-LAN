@@ -23,6 +23,10 @@ namespace eosr {
 // this callback gets it -- which is the whole point: waiting forever is worse than a clear refusal.
 void stub_complete(void* client_data, completion_delegate delegate, std::size_t info_size);
 
+// Queue a clean EOS_Success completion (with zeroed body) for non-critical queries like
+// Sanctions / PlayerDataStorage so games checking for bans before admitting a peer do not reject them.
+void stub_complete_success(void* client_data, completion_delegate delegate, std::size_t info_size);
+
 // Register a notification that never fires, and hand back a real id. The game gets something it can
 // pair a Remove call with, rather than an invalid id it may treat as an error.
 EOS_NotificationId stub_add_notification(void* client_data, completion_delegate delegate,

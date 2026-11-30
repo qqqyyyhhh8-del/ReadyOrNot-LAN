@@ -11,6 +11,7 @@
 #include "core/settings.h"
 #include "core/tracer.h"
 #include "interfaces/connect.h"
+#include "interfaces/ui.h"
 #include "net/message_router.h"
 #include "net/wire.h"
 #include "platform/rng.h"
@@ -29,6 +30,8 @@ const callback_type_id cb_unregister = 7;
 const callback_type_id cb_find = 8;
 const callback_type_id cb_stub = 9;
 const callback_type_id cb_notification = 10;
+const callback_type_id cb_notify_join_accepted = 11;
+const char* const kCompanionSessionSearchPrefix = "__eosr_companion_";
 
 // A search or a join that never hears back cannot hang forever.
 const std::chrono::milliseconds search_timeout(5000);
@@ -271,6 +274,8 @@ sdk_sessions::sdk_sessions(sdk_settings& settings, callback_manager& callbacks,
       network_(network),
       connect_(connect),
       next_search_id_(1),
+      next_ui_event_id_(0x10000001ULL),
+      ui_(0),
       registered_(false) {
 }
 
@@ -785,9 +790,13 @@ void sdk_sessions::end_session(const EOS_Sessions_EndSessionOptions* options, vo
         return;
     }
     if (entry->infos.state != static_cast<i32>(EOS_EOnlineSessionState::EOS_OSS_InProgress)) {
+        // RedpointEOS calls EndSession defensively during lobby creation/reset even while
+        // the session is still Pending. Do NOT transition a Pending lobby into Ended (which
+        // would block JoinSession with EOS_Sessions_NotAllowed)! Leave Pending as Pending
+        // and answer EOS_Success.
         deliver(cb_end, sizeof(EOS_Sessions_EndSessionCallbackInfo),
                 reinterpret_cast<completion_delegate>(delegate), client_data,
-                EOS_EResult::EOS_InvalidParameters);
+                EOS_EResult::EOS_Success);
         return;
     }
     entry->infos.state = static_cast<i32>(EOS_EOnlineSessionState::EOS_OSS_Ended);
@@ -951,11 +960,13 @@ void sdk_sessions::join_session(const EOS_Sessions_JoinSessionOptions* options, 
         return;
     }
 
-    // A match already under way is only joinable if the host said so.
+    // A match already under way is only joinable if the host said so. An Ended session (for
+    // example after a mission returns to the HQ lobby) is also joinable when open slots exist.
     const i32 state = found->infos.state;
     const bool in_progress = state == static_cast<i32>(EOS_EOnlineSessionState::EOS_OSS_InProgress);
     const bool pending = state == static_cast<i32>(EOS_EOnlineSessionState::EOS_OSS_Pending);
-    if (!(pending || (in_progress && found->infos.allow_join_in_progress))) {
+    const bool ended = state == static_cast<i32>(EOS_EOnlineSessionState::EOS_OSS_Ended);
+    if (!(pending || ended || (in_progress && found->infos.allow_join_in_progress))) {
         deliver(cb_join, sizeof(EOS_Sessions_JoinSessionCallbackInfo),
                 reinterpret_cast<completion_delegate>(delegate), client_data,
                 EOS_EResult::EOS_Sessions_NotAllowed);
@@ -1492,6 +1503,113 @@ EOS_EResult sdk_sessions::dump_session_state(
     return EOS_EResult::EOS_Success;
 }
 
+EOS_NotificationId sdk_sessions::add_notify_join_session_accepted(
+    void* client_data, EOS_Sessions_OnJoinSessionAcceptedCallback delegate) {
+    if (delegate == 0) {
+        return EOS_INVALID_NOTIFICATIONID;
+    }
+    std::unique_ptr<frame_result> result(new frame_result());
+    EOS_Sessions_JoinSessionAcceptedCallbackInfo* info =
+        static_cast<EOS_Sessions_JoinSessionAcceptedCallbackInfo*>(
+            result->create_callback(cb_notify_join_accepted,
+                                    sizeof(EOS_Sessions_JoinSessionAcceptedCallbackInfo),
+                                    reinterpret_cast<completion_delegate>(delegate)));
+    info->ClientData = client_data;
+    info->LocalUserId = 0;
+    info->UiEventId = 0;
+    return callbacks_.add_notification(this, std::move(result), "JoinSessionAccepted");
+}
+
+EOS_EResult sdk_sessions::copy_session_handle_by_ui_event_id(
+    const EOS_Sessions_CopySessionHandleByUiEventIdOptions* options, EOS_HSessionDetails* out) {
+    if (out == 0) {
+        return EOS_EResult::EOS_InvalidParameters;
+    }
+    *out = 0;
+    if (options == 0 || options->UiEventId == 0) {
+        return EOS_EResult::EOS_InvalidParameters;
+    }
+    std::map<EOS_UI_EventId, session_infos>::const_iterator it =
+        ui_event_sessions_.find(options->UiEventId);
+    if (it == ui_event_sessions_.end()) {
+        return EOS_EResult::EOS_NotFound;
+    }
+    std::unique_ptr<details_object> copy(new details_object());
+    copy->infos = it->second;
+    *out = reinterpret_cast<EOS_HSessionDetails>(details_.add(std::move(copy)));
+    return EOS_EResult::EOS_Success;
+}
+
+void sdk_sessions::trigger_companion_search() {
+    // Keep previous peer results until fresh replies arrive so the UI never flickers empty.
+    const std::vector<std::string> peers = network_.peer_ids();
+    if (peers.empty()) {
+        companion_sessions_.clear();
+        return;
+    }
+    session_search query;
+    query.search_id =
+        std::string(kCompanionSessionSearchPrefix) + std::to_string(next_search_id_++);
+    query.max_results = 64;
+    byte_writer writer;
+    serialize(writer, query);
+    for (std::size_t i = 0; i < peers.size(); i++) {
+        send_to(peers[i], message_type::session_search, writer);
+    }
+}
+
+std::vector<session_infos> sdk_sessions::companion_discovered_sessions() const {
+    std::vector<session_infos> out;
+    for (std::map<std::string, session_infos>::const_iterator it = companion_sessions_.begin();
+         it != companion_sessions_.end(); ++it) {
+        if (connect_.is_known_peer(it->second.owner_id)) {
+            out.push_back(it->second);
+        }
+    }
+    for (std::map<std::string, session>::const_iterator it = sessions_.begin();
+         it != sessions_.end(); ++it) {
+        if (it->second.local_state == session::hosting) {
+            out.push_back(it->second.infos);
+        }
+    }
+    return out;
+}
+
+bool sdk_sessions::trigger_join_session_accepted(const session_infos& target) {
+    if (target.session_id.empty() || target.owner_id.empty()) {
+        return false;
+    }
+    if (!connect_.is_known_peer(target.owner_id)) {
+        return false;
+    }
+    const EOS_UI_EventId event_id = static_cast<EOS_UI_EventId>(next_ui_event_id_++);
+    ui_event_sessions_[event_id] = target;
+    if (ui_ != 0) {
+        ui_->register_event_id(event_id);
+    }
+    if (ui_event_sessions_.size() > 64) {
+        ui_event_sessions_.erase(ui_event_sessions_.begin());
+    }
+    const EOS_ProductUserId local =
+        id_registry::instance().get_product_user_id(settings_.product_user_id());
+    const std::vector<EOS_NotificationId> ids =
+        callbacks_.notification_ids(this, cb_notify_join_accepted);
+    bool fired = false;
+    for (std::size_t i = 0; i < ids.size(); i++) {
+        frame_result* note = callbacks_.find_notification(this, ids[i]);
+        if (note == 0) {
+            continue;
+        }
+        EOS_Sessions_JoinSessionAcceptedCallbackInfo* info =
+            note->get_callback<EOS_Sessions_JoinSessionAcceptedCallbackInfo>();
+        info->LocalUserId = local;
+        info->UiEventId = event_id;
+        note->fire();
+        fired = true;
+    }
+    return fired;
+}
+
 // --- The engine hooks ---
 
 bool sdk_sessions::run_callbacks(frame_result& result) {
@@ -1623,6 +1741,23 @@ bool sdk_sessions::on_network_message(const net_envelope& message) {
         }
         session_search_response answer;
         if (!deserialize(reader, answer)) {
+            return true;
+        }
+        if (answer.search_id.compare(0, std::strlen(kCompanionSessionSearchPrefix),
+                                     kCompanionSessionSearchPrefix) == 0) {
+            std::map<std::string, session_infos>::iterator ci = companion_sessions_.begin();
+            while (ci != companion_sessions_.end()) {
+                if (ci->second.owner_id == message.source_id) {
+                    companion_sessions_.erase(ci++);
+                } else {
+                    ++ci;
+                }
+            }
+            for (std::size_t s = 0; s < answer.sessions.size(); s++) {
+                if (answer.sessions[s].owner_id == message.source_id) {
+                    companion_sessions_[answer.sessions[s].session_id] = answer.sessions[s];
+                }
+            }
             return true;
         }
         std::map<frame_result*, void*>::iterator it = pending_finds_.begin();

@@ -26,6 +26,28 @@ const callback_type_id cb_query_mappings = 3;
 const callback_type_id cb_login_status_changed = 4;
 const callback_type_id cb_auth_expiration = 5;
 const callback_type_id cb_stub = 6;
+const callback_type_id cb_create_device_id = 7;
+const callback_type_id cb_delete_device_id = 8;
+const callback_type_id cb_create_user = 9;
+const callback_type_id cb_query_external = 10;
+const callback_type_id cb_verify_id_token = 11;
+
+struct owned_external_account_info {
+    EOS_Connect_ExternalAccountInfo info;
+    std::string display_name;
+    std::string account_id;
+};
+
+struct owned_id_token {
+    EOS_Connect_IdToken token;
+    std::string jwt;
+};
+
+std::string make_local_jwt(const std::string& puid, const std::string& product_id) {
+    // Minimal 3-part dot-separated token structure so callers checking JWT shape accept it.
+    return "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0." + puid + "." +
+           (product_id.empty() ? std::string("eosr") : product_id);
+}
 
 // Every EOS async completion info begins with this common initial sequence, so we can fill the
 // two universal fields of any of them through this view.
@@ -308,6 +330,273 @@ void sdk_connect::queue_stub_result(void* client_data, completion_delegate deleg
     common_completion_prefix* prefix = static_cast<common_completion_prefix*>(payload);
     prefix->result_code = EOS_EResult::EOS_NotImplemented;
     prefix->client_data = client_data;
+    result->set_done(true);
+    callbacks_.add_callback(this, std::move(result));
+}
+
+void sdk_connect::create_device_id(const EOS_Connect_CreateDeviceIdOptions* options,
+                                   void* client_data,
+                                   EOS_Connect_OnCreateDeviceIdCallback delegate) {
+    if (delegate == 0) {
+        return;
+    }
+    std::unique_ptr<frame_result> result(new frame_result());
+    EOS_Connect_CreateDeviceIdCallbackInfo* info =
+        static_cast<EOS_Connect_CreateDeviceIdCallbackInfo*>(
+            result->create_callback(cb_create_device_id,
+                                    sizeof(EOS_Connect_CreateDeviceIdCallbackInfo),
+                                    reinterpret_cast<completion_delegate>(delegate)));
+    info->ResultCode = (options == 0) ? EOS_EResult::EOS_InvalidParameters : EOS_EResult::EOS_Success;
+    info->ClientData = client_data;
+    result->set_done(true);
+    callbacks_.add_callback(this, std::move(result));
+}
+
+void sdk_connect::delete_device_id(const EOS_Connect_DeleteDeviceIdOptions* options,
+                                   void* client_data,
+                                   EOS_Connect_OnDeleteDeviceIdCallback delegate) {
+    if (delegate == 0) {
+        return;
+    }
+    std::unique_ptr<frame_result> result(new frame_result());
+    EOS_Connect_DeleteDeviceIdCallbackInfo* info =
+        static_cast<EOS_Connect_DeleteDeviceIdCallbackInfo*>(
+            result->create_callback(cb_delete_device_id,
+                                    sizeof(EOS_Connect_DeleteDeviceIdCallbackInfo),
+                                    reinterpret_cast<completion_delegate>(delegate)));
+    info->ResultCode = (options == 0) ? EOS_EResult::EOS_InvalidParameters : EOS_EResult::EOS_Success;
+    info->ClientData = client_data;
+    result->set_done(true);
+    callbacks_.add_callback(this, std::move(result));
+}
+
+void sdk_connect::create_user(const EOS_Connect_CreateUserOptions* options, void* client_data,
+                              EOS_Connect_OnCreateUserCallback delegate) {
+    if (delegate == 0) {
+        return;
+    }
+    EOS_ProductUserId self =
+        id_registry::instance().get_product_user_id(settings_.product_user_id());
+    if (!is_logged_in()) {
+        local_users_.push_back(self);
+    }
+    std::unique_ptr<frame_result> result(new frame_result());
+    EOS_Connect_CreateUserCallbackInfo* info = static_cast<EOS_Connect_CreateUserCallbackInfo*>(
+        result->create_callback(cb_create_user, sizeof(EOS_Connect_CreateUserCallbackInfo),
+                                reinterpret_cast<completion_delegate>(delegate)));
+    info->ResultCode = (options == 0) ? EOS_EResult::EOS_InvalidParameters : EOS_EResult::EOS_Success;
+    info->ClientData = client_data;
+    info->LocalUserId = (options == 0) ? 0 : self;
+    result->set_done(true);
+    callbacks_.add_callback(this, std::move(result));
+}
+
+void sdk_connect::query_external_account_mappings(
+    const EOS_Connect_QueryExternalAccountMappingsOptions* options, void* client_data,
+    EOS_Connect_OnQueryExternalAccountMappingsCallback delegate) {
+    if (delegate == 0) {
+        return;
+    }
+    std::unique_ptr<frame_result> result(new frame_result());
+    EOS_Connect_QueryExternalAccountMappingsCallbackInfo* info =
+        static_cast<EOS_Connect_QueryExternalAccountMappingsCallbackInfo*>(
+            result->create_callback(cb_query_external,
+                                    sizeof(EOS_Connect_QueryExternalAccountMappingsCallbackInfo),
+                                    reinterpret_cast<completion_delegate>(delegate)));
+    info->ResultCode = (options == 0) ? EOS_EResult::EOS_InvalidParameters : EOS_EResult::EOS_Success;
+    info->ClientData = client_data;
+    info->LocalUserId = (options != 0) ? options->LocalUserId : 0;
+    result->set_done(true);
+    callbacks_.add_callback(this, std::move(result));
+}
+
+EOS_ProductUserId sdk_connect::get_external_account_mapping(
+    const EOS_Connect_GetExternalAccountMappingsOptions* options) const {
+    if (options == 0 || options->TargetExternalUserId == 0) {
+        return 0;
+    }
+    const std::string target = options->TargetExternalUserId;
+    // Match against self or known peers by PUID or EpicAccountId.
+    if (target == settings_.product_user_id() || target == settings_.epic_account_id()) {
+        return id_registry::instance().get_product_user_id(settings_.product_user_id());
+    }
+    if (peers_.find(target) != peers_.end()) {
+        return id_registry::instance().get_product_user_id(target);
+    }
+    std::map<std::string, std::string>::const_iterator it = peers_.begin();
+    for (; it != peers_.end(); ++it) {
+        if (network_.peer_epic_id(it->first) == target) {
+            return id_registry::instance().get_product_user_id(it->first);
+        }
+    }
+    return 0;
+}
+
+u32 sdk_connect::get_product_user_external_account_count(
+    const EOS_Connect_GetProductUserExternalAccountCountOptions* options) const {
+    if (options == 0 || options->TargetUserId == 0 || !options->TargetUserId->valid) {
+        return 0;
+    }
+    const std::string target = options->TargetUserId->id_str;
+    if (target == settings_.product_user_id() || peers_.find(target) != peers_.end()) {
+        return 1;
+    }
+    return 0;
+}
+
+EOS_EResult sdk_connect::copy_product_user_info(
+    const EOS_Connect_CopyProductUserInfoOptions* options,
+    EOS_Connect_ExternalAccountInfo** out_info) const {
+    if (out_info == 0) {
+        return EOS_EResult::EOS_InvalidParameters;
+    }
+    *out_info = 0;
+    if (options == 0 || options->TargetUserId == 0 || !options->TargetUserId->valid) {
+        return EOS_EResult::EOS_InvalidParameters;
+    }
+    const std::string target = options->TargetUserId->id_str;
+    std::string display_name;
+    std::string account_id;
+    if (target == settings_.product_user_id()) {
+        display_name = settings_.username();
+        account_id = settings_.epic_account_id();
+    } else {
+        std::map<std::string, std::string>::const_iterator it = peers_.find(target);
+        if (it == peers_.end()) {
+            return EOS_EResult::EOS_NotFound;
+        }
+        display_name = it->second;
+        account_id = network_.peer_epic_id(target);
+        if (account_id.empty()) {
+            account_id = target;
+        }
+    }
+    owned_external_account_info* holder = new owned_external_account_info();
+    holder->display_name = display_name;
+    holder->account_id = account_id;
+    holder->info.ApiVersion = EOS_CONNECT_EXTERNALACCOUNTINFO_API_LATEST;
+    holder->info.ProductUserId = id_registry::instance().get_product_user_id(target);
+    holder->info.DisplayName = holder->display_name.c_str();
+    holder->info.AccountId = holder->account_id.c_str();
+    holder->info.AccountIdType = EOS_EExternalAccountType::EOS_EAT_EPIC;
+    holder->info.LastLoginTime = EOS_CONNECT_TIME_UNDEFINED;
+    *out_info = &holder->info;
+    return EOS_EResult::EOS_Success;
+}
+
+EOS_EResult sdk_connect::copy_product_user_external_account_by_index(
+    const EOS_Connect_CopyProductUserExternalAccountByIndexOptions* options,
+    EOS_Connect_ExternalAccountInfo** out_info) const {
+    if (out_info == 0) {
+        return EOS_EResult::EOS_InvalidParameters;
+    }
+    *out_info = 0;
+    if (options == 0 || options->ExternalAccountInfoIndex != 0) {
+        return EOS_EResult::EOS_NotFound;
+    }
+    EOS_Connect_CopyProductUserInfoOptions mapped = {};
+    mapped.ApiVersion = EOS_CONNECT_COPYPRODUCTUSERINFO_API_LATEST;
+    mapped.TargetUserId = options->TargetUserId;
+    return copy_product_user_info(&mapped, out_info);
+}
+
+EOS_EResult sdk_connect::copy_product_user_external_account_by_account_type(
+    const EOS_Connect_CopyProductUserExternalAccountByAccountTypeOptions* options,
+    EOS_Connect_ExternalAccountInfo** out_info) const {
+    if (out_info == 0) {
+        return EOS_EResult::EOS_InvalidParameters;
+    }
+    *out_info = 0;
+    if (options == 0) {
+        return EOS_EResult::EOS_InvalidParameters;
+    }
+    EOS_Connect_CopyProductUserInfoOptions mapped = {};
+    mapped.ApiVersion = EOS_CONNECT_COPYPRODUCTUSERINFO_API_LATEST;
+    mapped.TargetUserId = options->TargetUserId;
+    return copy_product_user_info(&mapped, out_info);
+}
+
+EOS_EResult sdk_connect::copy_product_user_external_account_by_account_id(
+    const EOS_Connect_CopyProductUserExternalAccountByAccountIdOptions* options,
+    EOS_Connect_ExternalAccountInfo** out_info) const {
+    if (out_info == 0) {
+        return EOS_EResult::EOS_InvalidParameters;
+    }
+    *out_info = 0;
+    if (options == 0) {
+        return EOS_EResult::EOS_InvalidParameters;
+    }
+    EOS_Connect_CopyProductUserInfoOptions mapped = {};
+    mapped.ApiVersion = EOS_CONNECT_COPYPRODUCTUSERINFO_API_LATEST;
+    mapped.TargetUserId = options->TargetUserId;
+    return copy_product_user_info(&mapped, out_info);
+}
+
+void sdk_connect::release_external_account_info(EOS_Connect_ExternalAccountInfo* info) {
+    if (info == 0) {
+        return;
+    }
+    delete reinterpret_cast<owned_external_account_info*>(info);
+}
+
+EOS_EResult sdk_connect::copy_id_token(const EOS_Connect_CopyIdTokenOptions* options,
+                                       EOS_Connect_IdToken** out_token) const {
+    if (out_token == 0) {
+        return EOS_EResult::EOS_InvalidParameters;
+    }
+    *out_token = 0;
+    if (options == 0 || options->LocalUserId == 0 || !options->LocalUserId->valid) {
+        return EOS_EResult::EOS_InvalidParameters;
+    }
+    if (!is_logged_in() || options->LocalUserId != local_user()) {
+        return EOS_EResult::EOS_NotFound;
+    }
+    owned_id_token* holder = new owned_id_token();
+    holder->jwt = make_local_jwt(settings_.product_user_id(), settings_.product_id());
+    holder->token.ApiVersion = EOS_CONNECT_IDTOKEN_API_LATEST;
+    holder->token.ProductUserId = options->LocalUserId;
+    holder->token.JsonWebToken = holder->jwt.c_str();
+    *out_token = &holder->token;
+    return EOS_EResult::EOS_Success;
+}
+
+void sdk_connect::release_id_token(EOS_Connect_IdToken* token) {
+    if (token == 0) {
+        return;
+    }
+    delete reinterpret_cast<owned_id_token*>(token);
+}
+
+void sdk_connect::verify_id_token(const EOS_Connect_VerifyIdTokenOptions* options,
+                                  void* client_data,
+                                  EOS_Connect_OnVerifyIdTokenCallback delegate) {
+    if (delegate == 0) {
+        return;
+    }
+    std::unique_ptr<frame_result> result(new frame_result());
+    EOS_Connect_VerifyIdTokenCallbackInfo* info =
+        static_cast<EOS_Connect_VerifyIdTokenCallbackInfo*>(
+            result->create_callback(cb_verify_id_token,
+                                    sizeof(EOS_Connect_VerifyIdTokenCallbackInfo),
+                                    reinterpret_cast<completion_delegate>(delegate)));
+    info->ClientData = client_data;
+    if (options == 0 || options->IdToken == 0 || options->IdToken->ProductUserId == 0) {
+        info->ResultCode = EOS_EResult::EOS_InvalidParameters;
+        info->ProductUserId = 0;
+        info->bIsAccountInfoPresent = EOS_FALSE;
+    } else {
+        info->ResultCode = EOS_EResult::EOS_Success;
+        info->ProductUserId = options->IdToken->ProductUserId;
+        info->bIsAccountInfoPresent = EOS_FALSE;
+        info->AccountIdType = EOS_EExternalAccountType::EOS_EAT_EPIC;
+        info->AccountId = "";
+        info->Platform = "WIN";
+        info->DeviceType = "PC";
+        info->ClientId = settings_.client_id().c_str();
+        info->ProductId = settings_.product_id().c_str();
+        info->SandboxId = settings_.sandbox_id().c_str();
+        info->DeploymentId = settings_.deployment_id().c_str();
+    }
     result->set_done(true);
     callbacks_.add_callback(this, std::move(result));
 }

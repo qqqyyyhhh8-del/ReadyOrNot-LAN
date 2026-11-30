@@ -41,6 +41,7 @@ add_executable(unit_tests
     unit/test_integratedplatform.cpp
     unit/test_friends.cpp
     unit/test_userinfo.cpp
+    unit/test_rtc_direct_broker.cpp
 )
 target_link_libraries(unit_tests PRIVATE eosr_core doctest)
 

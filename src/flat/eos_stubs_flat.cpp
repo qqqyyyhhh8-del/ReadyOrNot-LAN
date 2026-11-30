@@ -41,6 +41,12 @@
 #include "eos_titlestorage.h"
 #include "eos_titlestorage_types.h"
 
+#include <memory>
+
+#include "core/callback_manager.h"
+#include "core/frame_result.h"
+#include "core/i_run_callback.h"
+#include "core/platform.h"
 #include "core/runtime.h"
 #include "core/stub_completion.h"
 #include "core/tracer.h"
@@ -1512,16 +1518,14 @@ EOS_DECLARE_FUNC(EOS_EResult) EOS_Metrics_BeginPlayerSession(EOS_HMetrics Handle
     eosr::trace_scope eosr_trace(eosr::global_tracer(), "EOS_Metrics_BeginPlayerSession", (Options != NULL) ? Options->ApiVersion : 0, eosr::call_mode::sync);
     (void)Handle;
     (void)Options;
-    eosr_trace.returns(eosr::stub_not_implemented_return());
-    return EOS_EResult::EOS_NotImplemented;
+    return eosr::traced_result(eosr_trace, EOS_EResult::EOS_Success);
 }
 
 EOS_DECLARE_FUNC(EOS_EResult) EOS_Metrics_EndPlayerSession(EOS_HMetrics Handle, const EOS_Metrics_EndPlayerSessionOptions* Options) {
     eosr::trace_scope eosr_trace(eosr::global_tracer(), "EOS_Metrics_EndPlayerSession", (Options != NULL) ? Options->ApiVersion : 0, eosr::call_mode::sync);
     (void)Handle;
     (void)Options;
-    eosr_trace.returns(eosr::stub_not_implemented_return());
-    return EOS_EResult::EOS_NotImplemented;
+    return eosr::traced_result(eosr_trace, EOS_EResult::EOS_Success);
 }
 
 // --- eos_mods.h ---
@@ -1666,10 +1670,8 @@ EOS_DECLARE_FUNC(EOS_EResult) EOS_PlayerDataStorage_GetFileMetadataCount(EOS_HPl
     eosr::trace_scope eosr_trace(eosr::global_tracer(), "EOS_PlayerDataStorage_GetFileMetadataCount", (GetFileMetadataCountOptions != NULL) ? GetFileMetadataCountOptions->ApiVersion : 0, eosr::call_mode::sync);
     (void)Handle;
     (void)GetFileMetadataCountOptions;
-    (void)OutFileMetadataCount;
-    if (OutFileMetadataCount != NULL) { *OutFileMetadataCount = static_cast<int32_t>(0); }
-    eosr_trace.returns(eosr::stub_not_implemented_return());
-    return EOS_EResult::EOS_NotImplemented;
+    if (OutFileMetadataCount != NULL) { *OutFileMetadataCount = 0; }
+    return eosr::traced_result(eosr_trace, EOS_EResult::EOS_Success);
 }
 
 EOS_DECLARE_FUNC(void) EOS_PlayerDataStorage_QueryFile(EOS_HPlayerDataStorage Handle, const EOS_PlayerDataStorage_QueryFileOptions* QueryFileOptions, void* ClientData, const EOS_PlayerDataStorage_OnQueryFileCompleteCallback CompletionCallback) {
@@ -1685,10 +1687,29 @@ EOS_DECLARE_FUNC(void) EOS_PlayerDataStorage_QueryFile(EOS_HPlayerDataStorage Ha
 EOS_DECLARE_FUNC(void) EOS_PlayerDataStorage_QueryFileList(EOS_HPlayerDataStorage Handle, const EOS_PlayerDataStorage_QueryFileListOptions* QueryFileListOptions, void* ClientData, const EOS_PlayerDataStorage_OnQueryFileListCompleteCallback CompletionCallback) {
     eosr::trace_scope eosr_trace(eosr::global_tracer(), "EOS_PlayerDataStorage_QueryFileList", (QueryFileListOptions != NULL) ? QueryFileListOptions->ApiVersion : 0, eosr::call_mode::async);
     (void)Handle;
-    (void)QueryFileListOptions;
-    (void)ClientData;
-    (void)CompletionCallback;
-    eosr::stub_complete(ClientData,
+    if (CompletionCallback != NULL) {
+        eosr::sdk_platform* plat = eosr::platform_current();
+        if (plat != 0 && plat->is_created()) {
+            std::unique_ptr<eosr::frame_result> res(new eosr::frame_result());
+            EOS_PlayerDataStorage_QueryFileListCallbackInfo* info =
+                static_cast<EOS_PlayerDataStorage_QueryFileListCallbackInfo*>(
+                    res->create_callback(0, sizeof(EOS_PlayerDataStorage_QueryFileListCallbackInfo),
+                                         reinterpret_cast<eosr::completion_delegate>(CompletionCallback)));
+            info->ResultCode = EOS_EResult::EOS_Success;
+            info->ClientData = ClientData;
+            info->LocalUserId = (QueryFileListOptions != NULL) ? QueryFileListOptions->LocalUserId : 0;
+            info->FileCount = 0;
+            res->set_done(true);
+            static struct : eosr::i_run_callback {
+                bool cb_run_frame() { return false; }
+                bool run_callbacks(eosr::frame_result&) { return false; }
+                void free_callback(eosr::frame_result&) {}
+            } pds_owner;
+            plat->callbacks().add_callback(&pds_owner, std::move(res));
+            return;
+        }
+    }
+    eosr::stub_complete_success(ClientData,
         reinterpret_cast<eosr::completion_delegate>(CompletionCallback), sizeof(EOS_PlayerDataStorage_QueryFileListCallbackInfo));
 }
 
@@ -1788,6 +1809,8 @@ EOS_DECLARE_FUNC(void) EOS_Reports_SendPlayerBehaviorReport(EOS_HReports Handle,
         reinterpret_cast<eosr::completion_delegate>(CompletionDelegate), sizeof(EOS_Reports_SendPlayerBehaviorReportCompleteCallbackInfo));
 }
 
+// --- eos_rtc.h / eos_rtc_admin.h / eos_rtc_audio.h moved to src/flat/eos_rtc_flat.cpp ---
+#if 0
 // --- eos_rtc.h ---
 
 EOS_DECLARE_FUNC(EOS_NotificationId) EOS_RTC_AddNotifyDisconnected(EOS_HRTC Handle, const EOS_RTC_AddNotifyDisconnectedOptions* Options, void* ClientData, const EOS_RTC_OnDisconnectedCallback CompletionDelegate) {
@@ -2320,6 +2343,7 @@ EOS_DECLARE_FUNC(void) EOS_RTCAudio_OutputDeviceInformation_Release(EOS_RTCAudio
     eosr::trace_scope eosr_trace(eosr::global_tracer(), "EOS_RTCAudio_OutputDeviceInformation_Release", 0, eosr::call_mode::sync);
     (void)DeviceInformation;
 }
+#endif
 
 // --- eos_rtc_data.h ---
 
@@ -2420,10 +2444,31 @@ EOS_DECLARE_FUNC(uint32_t) EOS_Sanctions_GetPlayerSanctionCount(EOS_HSanctions H
 EOS_DECLARE_FUNC(void) EOS_Sanctions_QueryActivePlayerSanctions(EOS_HSanctions Handle, const EOS_Sanctions_QueryActivePlayerSanctionsOptions* Options, void* ClientData, const EOS_Sanctions_OnQueryActivePlayerSanctionsCallback CompletionDelegate) {
     eosr::trace_scope eosr_trace(eosr::global_tracer(), "EOS_Sanctions_QueryActivePlayerSanctions", (Options != NULL) ? Options->ApiVersion : 0, eosr::call_mode::async);
     (void)Handle;
-    (void)Options;
-    (void)ClientData;
-    (void)CompletionDelegate;
-    eosr::stub_complete(ClientData,
+    // Games like Ready or Not check active sanctions when admitting a joining player; answer
+    // EOS_Success with 0 active sanctions so LAN teammates are never rejected by a ban-check failure.
+    if (CompletionDelegate != NULL) {
+        eosr::sdk_platform* plat = eosr::platform_current();
+        if (plat != 0 && plat->is_created()) {
+            std::unique_ptr<eosr::frame_result> res(new eosr::frame_result());
+            EOS_Sanctions_QueryActivePlayerSanctionsCallbackInfo* info =
+                static_cast<EOS_Sanctions_QueryActivePlayerSanctionsCallbackInfo*>(
+                    res->create_callback(0, sizeof(EOS_Sanctions_QueryActivePlayerSanctionsCallbackInfo),
+                                         reinterpret_cast<eosr::completion_delegate>(CompletionDelegate)));
+            info->ResultCode = EOS_EResult::EOS_Success;
+            info->ClientData = ClientData;
+            info->TargetUserId = (Options != NULL) ? Options->TargetUserId : 0;
+            info->LocalUserId = (Options != NULL) ? Options->LocalUserId : 0;
+            res->set_done(true);
+            static struct : eosr::i_run_callback {
+                bool cb_run_frame() { return false; }
+                bool run_callbacks(eosr::frame_result&) { return false; }
+                void free_callback(eosr::frame_result&) {}
+            } sanctions_owner;
+            plat->callbacks().add_callback(&sanctions_owner, std::move(res));
+            return;
+        }
+    }
+    eosr::stub_complete_success(ClientData,
         reinterpret_cast<eosr::completion_delegate>(CompletionDelegate), sizeof(EOS_Sanctions_QueryActivePlayerSanctionsCallbackInfo));
 }
 

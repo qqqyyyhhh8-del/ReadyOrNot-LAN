@@ -10,6 +10,8 @@
 #include "core/settings.h"
 #include "core/tracer.h"
 #include "interfaces/connect.h"
+#include "interfaces/rtc.h"
+#include "interfaces/ui.h"
 #include "net/message_router.h"
 #include "net/wire.h"
 #include "platform/rng.h"
@@ -31,6 +33,8 @@ const callback_type_id cb_notification = 10;
 const callback_type_id cb_notify_update = 11;
 const callback_type_id cb_notify_member_update = 12;
 const callback_type_id cb_notify_member_status = 13;
+const callback_type_id cb_notify_join_accepted = 14;
+const char* const kCompanionSearchPrefix = "__eosr_companion_";
 
 const std::chrono::milliseconds search_timeout(5000);
 const std::chrono::milliseconds join_timeout(5000);
@@ -260,7 +264,7 @@ void fill_details_info(details_info_holder& holder, const lobby_infos& infos) {
 sdk_lobby::sdk_lobby(sdk_settings& settings, callback_manager& callbacks, message_router& network,
                      sdk_connect& connect)
     : settings_(settings), callbacks_(callbacks), network_(network), connect_(connect),
-      next_search_id_(1), registered_(false) {}
+      next_search_id_(1), next_ui_event_id_(1), rtc_(0), ui_(0), registered_(false) {}
 
 sdk_lobby::~sdk_lobby() {
     emu_deinit();
@@ -653,6 +657,9 @@ void sdk_lobby::create_lobby(const EOS_Lobby_CreateLobbyOptions* options, void* 
     created.infos.members.push_back(owner); // the host is the first member
     created.infos.available_slots = open_slots_of(created.infos);
     lobbies_[lobby_id] = created;
+    if (created.infos.rtc_enabled && rtc_ != 0) {
+        rtc_->lobby_join_room(std::string("rtc:") + lobby_id);
+    }
 
     deliver_id(cb_create, sizeof(EOS_Lobby_CreateLobbyCallbackInfo),
                reinterpret_cast<completion_delegate>(delegate), client_data,
@@ -690,6 +697,9 @@ void sdk_lobby::destroy_lobby(const EOS_Lobby_DestroyLobbyOptions* options, void
         serialize(writer, leaving);
         send_to(entry->infos.owner_id, message_type::lobby_leave, writer);
     }
+    if (entry->infos.rtc_enabled && rtc_ != 0) {
+        rtc_->lobby_leave_room(std::string("rtc:") + lobby_id);
+    }
     lobbies_.erase(lobby_id);
     deliver_id(cb_destroy, sizeof(EOS_Lobby_DestroyLobbyCallbackInfo),
                reinterpret_cast<completion_delegate>(delegate), client_data,
@@ -724,6 +734,9 @@ void sdk_lobby::leave_lobby(const EOS_Lobby_LeaveLobbyOptions* options, void* cl
         leaving.member.user_id = settings_.product_user_id();
         serialize(writer, leaving);
         send_to(entry->infos.owner_id, message_type::lobby_leave, writer);
+    }
+    if (entry->infos.rtc_enabled && rtc_ != 0) {
+        rtc_->lobby_leave_room(std::string("rtc:") + lobby_id);
     }
     lobbies_.erase(lobby_id);
     deliver_id(cb_leave, sizeof(EOS_Lobby_LeaveLobbyCallbackInfo),
@@ -1265,8 +1278,124 @@ EOS_EResult sdk_lobby::get_rtc_room_name(const EOS_Lobby_GetRTCRoomNameOptions* 
     return EOS_EResult::EOS_Success;
 }
 
-EOS_Bool sdk_lobby::is_rtc_room_connected(const EOS_Lobby_IsRTCRoomConnectedOptions*) const {
-    return EOS_FALSE; // voice rooms are named but not carried
+EOS_Bool sdk_lobby::is_rtc_room_connected(const EOS_Lobby_IsRTCRoomConnectedOptions* options) const {
+    if (options == 0 || options->LobbyId == 0 || rtc_ == 0) {
+        return EOS_FALSE;
+    }
+    const lobby* entry = find_lobby(options->LobbyId);
+    if (entry == 0 || !entry->infos.rtc_enabled) {
+        return EOS_FALSE;
+    }
+    return rtc_->is_in_room(std::string("rtc:") + entry->infos.lobby_id) ? EOS_TRUE : EOS_FALSE;
+}
+
+EOS_NotificationId sdk_lobby::add_notify_join_lobby_accepted(
+    void* client_data, EOS_Lobby_OnJoinLobbyAcceptedCallback delegate) {
+    if (delegate == 0) {
+        return EOS_INVALID_NOTIFICATIONID;
+    }
+    std::unique_ptr<frame_result> result(new frame_result());
+    EOS_Lobby_JoinLobbyAcceptedCallbackInfo* info =
+        static_cast<EOS_Lobby_JoinLobbyAcceptedCallbackInfo*>(
+            result->create_callback(cb_notify_join_accepted,
+                                    sizeof(EOS_Lobby_JoinLobbyAcceptedCallbackInfo),
+                                    reinterpret_cast<completion_delegate>(delegate)));
+    info->ClientData = client_data;
+    info->LocalUserId = 0;
+    info->UiEventId = 0;
+    return callbacks_.add_notification(this, std::move(result), "JoinLobbyAccepted");
+}
+
+EOS_EResult sdk_lobby::copy_lobby_details_handle_by_ui_event_id(
+    const EOS_Lobby_CopyLobbyDetailsHandleByUiEventIdOptions* options, EOS_HLobbyDetails* out) {
+    if (out == 0) {
+        return EOS_EResult::EOS_InvalidParameters;
+    }
+    *out = 0;
+    if (options == 0 || options->UiEventId == 0) {
+        return EOS_EResult::EOS_InvalidParameters;
+    }
+    std::map<EOS_UI_EventId, lobby_infos>::const_iterator it =
+        ui_event_lobbies_.find(options->UiEventId);
+    if (it == ui_event_lobbies_.end()) {
+        return EOS_EResult::EOS_NotFound;
+    }
+    std::unique_ptr<details_object> copy(new details_object());
+    copy->infos = it->second;
+    *out = reinterpret_cast<EOS_HLobbyDetails>(details_.add(std::move(copy)));
+    return EOS_EResult::EOS_Success;
+}
+
+void sdk_lobby::trigger_companion_search() {
+    // Do NOT clear companion_lobbies_ upfront; replace per responding peer when its answer
+    // arrives so the UI never flickers empty while waiting for network RTT.
+    const std::vector<std::string> peers = network_.peer_ids();
+    if (peers.empty()) {
+        companion_lobbies_.clear();
+        return;
+    }
+    lobby_search query;
+    query.search_id = std::string(kCompanionSearchPrefix) + std::to_string(next_search_id_++);
+    query.max_results = 64;
+    byte_writer writer;
+    serialize(writer, query);
+    for (std::size_t i = 0; i < peers.size(); i++) {
+        send_to(peers[i], message_type::lobby_search, writer);
+    }
+}
+
+std::vector<lobby_infos> sdk_lobby::companion_discovered_lobbies() const {
+    std::vector<lobby_infos> out;
+    for (std::map<std::string, lobby_infos>::const_iterator it = companion_lobbies_.begin();
+         it != companion_lobbies_.end(); ++it) {
+        if (connect_.is_known_peer(it->second.owner_id)) {
+            out.push_back(it->second);
+        }
+    }
+    // Also include locally hosted lobbies so companion shows our own room status too.
+    for (std::map<std::string, lobby>::const_iterator it = lobbies_.begin(); it != lobbies_.end();
+         ++it) {
+        if (it->second.local_state == lobby::hosting) {
+            out.push_back(it->second.infos);
+        }
+    }
+    return out;
+}
+
+bool sdk_lobby::trigger_join_lobby_accepted(const lobby_infos& target) {
+    if (target.lobby_id.empty() || target.owner_id.empty()) {
+        return false;
+    }
+    if (!connect_.is_known_peer(target.owner_id)) {
+        return false;
+    }
+    const EOS_UI_EventId event_id = static_cast<EOS_UI_EventId>(next_ui_event_id_++);
+    ui_event_lobbies_[event_id] = target;
+    if (ui_ != 0) {
+        ui_->register_event_id(event_id);
+    }
+    if (ui_event_lobbies_.size() > 64) {
+        ui_event_lobbies_.erase(ui_event_lobbies_.begin());
+    }
+
+    const EOS_ProductUserId local =
+        id_registry::instance().get_product_user_id(settings_.product_user_id());
+    const std::vector<EOS_NotificationId> ids =
+        callbacks_.notification_ids(this, cb_notify_join_accepted);
+    bool fired = false;
+    for (std::size_t i = 0; i < ids.size(); i++) {
+        frame_result* note = callbacks_.find_notification(this, ids[i]);
+        if (note == 0) {
+            continue;
+        }
+        EOS_Lobby_JoinLobbyAcceptedCallbackInfo* info =
+            note->get_callback<EOS_Lobby_JoinLobbyAcceptedCallbackInfo>();
+        info->LocalUserId = local;
+        info->UiEventId = event_id;
+        note->fire();
+        fired = true;
+    }
+    return fired;
 }
 
 // --- Notifications ---
@@ -1741,6 +1870,25 @@ bool sdk_lobby::on_network_message(const net_envelope& message) {
         if (!deserialize(reader, answer)) {
             return true;
         }
+        // Companion background search responses populate the read-only room list cache.
+        if (answer.search_id.compare(0, std::strlen(kCompanionSearchPrefix),
+                                     kCompanionSearchPrefix) == 0) {
+            // Replace previous cached lobbies from this specific peer without wiping others.
+            std::map<std::string, lobby_infos>::iterator ci = companion_lobbies_.begin();
+            while (ci != companion_lobbies_.end()) {
+                if (ci->second.owner_id == message.source_id) {
+                    companion_lobbies_.erase(ci++);
+                } else {
+                    ++ci;
+                }
+            }
+            for (std::size_t l = 0; l < answer.lobbies.size(); l++) {
+                if (answer.lobbies[l].owner_id == message.source_id) {
+                    companion_lobbies_[answer.lobbies[l].lobby_id] = answer.lobbies[l];
+                }
+            }
+            return true;
+        }
         std::map<frame_result*, void*>::iterator it = pending_finds_.begin();
         for (; it != pending_finds_.end(); ++it) {
             search_object* object = searches_.find(it->second);
@@ -1847,6 +1995,9 @@ bool sdk_lobby::on_network_message(const net_envelope& message) {
         if (answer.reason == static_cast<i32>(EOS_EResult::EOS_Success)) {
             entry->infos.owner_id = message.source_id; // learned, for a by-id join
             entry->local_state = lobby::joined;
+            if (entry->infos.rtc_enabled && rtc_ != 0) {
+                rtc_->lobby_join_room(std::string("rtc:") + entry->infos.lobby_id);
+            }
         } else if (entry->local_state == lobby::joining) {
             lobbies_.erase(answer.lobby_id);
         }
@@ -1958,6 +2109,9 @@ bool sdk_lobby::on_network_message(const net_envelope& message) {
         if (entry == 0 || entry->local_state == lobby::hosting ||
             entry->infos.owner_id != message.source_id) {
             return true;
+        }
+        if (entry->infos.rtc_enabled && rtc_ != 0) {
+            rtc_->lobby_leave_room(std::string("rtc:") + notice.lobby_id);
         }
         lobbies_.erase(notice.lobby_id);
         // The reason on the wire tells us whether this was a kick aimed at us or the whole lobby

@@ -270,6 +270,41 @@ bool socket::set_reuseaddr(bool enabled) {
     return true;
 }
 
+int socket::poll_connect() {
+    if (handle_ == invalid_socket) {
+        last_error_ = sock_error::other;
+        return -1;
+    }
+    struct pollfd pfd;
+    pfd.fd = fd_of(handle_);
+    pfd.events = POLLOUT;
+    pfd.revents = 0;
+    const int sel = ::poll(&pfd, 1, 0);
+    if (sel == 0) {
+        last_error_ = sock_error::in_progress;
+        return 0;
+    }
+    if (sel < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+        int so_err = 0;
+        socklen_t len = sizeof(so_err);
+        ::getsockopt(fd_of(handle_), SOL_SOCKET, SO_ERROR, &so_err, &len);
+        last_error_ = map_errno(so_err != 0 ? so_err : errno);
+        return -1;
+    }
+    if ((pfd.revents & POLLOUT) != 0) {
+        int so_err = 0;
+        socklen_t len = sizeof(so_err);
+        if (::getsockopt(fd_of(handle_), SOL_SOCKET, SO_ERROR, &so_err, &len) == 0 && so_err == 0) {
+            last_error_ = sock_error::none;
+            return 1;
+        }
+        last_error_ = map_errno(so_err);
+        return -1;
+    }
+    last_error_ = sock_error::in_progress;
+    return 0;
+}
+
 std::size_t socket::bytes_available() {
     int count = 0;
     if (ioctl(fd_of(handle_), FIONREAD, &count) != 0 || count < 0) {

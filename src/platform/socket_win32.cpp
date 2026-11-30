@@ -239,6 +239,48 @@ bool socket::set_reuseaddr(bool enabled) {
     return true;
 }
 
+int socket::poll_connect() {
+    if (handle_ == invalid_socket) {
+        last_error_ = sock_error::other;
+        return -1;
+    }
+    const SOCKET s = sock_of(handle_);
+    fd_set wfds;
+    fd_set efds;
+    FD_ZERO(&wfds);
+    FD_ZERO(&efds);
+    FD_SET(s, &wfds);
+    FD_SET(s, &efds);
+    timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 0;
+    const int sel = ::select(0, 0, &wfds, &efds, &tv);
+    if (sel == 0) {
+        last_error_ = sock_error::in_progress;
+        return 0;
+    }
+    if (sel < 0 || FD_ISSET(s, &efds)) {
+        int so_err = 0;
+        int len = sizeof(so_err);
+        ::getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &len);
+        last_error_ = map_wsa(so_err != 0 ? so_err : WSAGetLastError());
+        return -1;
+    }
+    if (FD_ISSET(s, &wfds)) {
+        int so_err = 0;
+        int len = sizeof(so_err);
+        if (::getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &len) == 0 &&
+            so_err == 0) {
+            last_error_ = sock_error::none;
+            return 1;
+        }
+        last_error_ = map_wsa(so_err);
+        return -1;
+    }
+    last_error_ = sock_error::in_progress;
+    return 0;
+}
+
 std::size_t socket::bytes_available() {
     u_long count = 0;
     if (::ioctlsocket(sock_of(handle_), FIONREAD, &count) != 0) {

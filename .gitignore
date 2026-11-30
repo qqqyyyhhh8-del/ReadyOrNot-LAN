@@ -57,3 +57,42 @@ eosr-test-profiles/
 # Quarto wiki build output
 /wiki/_site/
 /wiki/.quarto/
+
+# Additional CMake / Ninja build output
+/build-*/
+/cmake-build-*/
+CTestTestfile.cmake
+Testing/
+build.ninja
+rules.ninja
+.ninja_deps
+.ninja_log
+compile_commands.json
+
+# Executables, versioned libraries and debug symbols
+*.exe
+*.so.*
+*.pdb
+*.ilk
+*.exp
+
+# Local player configuration, identities and diagnostics
+eosr.json
+companion_state.txt
+profile.key
+profile-*.key
+profile.lock
+profile-*.lock
+/traces/
+/ron_inspection*.json
+*.log
+*.dll.orig
+*.dll.bak
+
+# Additional editor / tooling caches
+.cache/
+*.pyo
+*.swp
+*.swo
+*~
+Desktop.ini

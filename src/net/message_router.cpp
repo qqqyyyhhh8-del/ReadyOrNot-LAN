@@ -66,8 +66,12 @@ const std::size_t frame_prefix_len = 4;
 // neither has to be guessed at from its shape.
 const u8 datagram_discovery = 0x01;
 const u8 datagram_p2p = 0x02;
+const u8 datagram_rtc = 0x03;
 // [kind][u32 tag][u64 sequence], then the sealed body.
 const std::size_t datagram_header_len = 1 + 4 + 8;
+
+const std::chrono::milliseconds direct_retry_interval(1500);
+const char* const direct_dial_prefix = "direct:";
 
 // Ten discovery slots, so up to ten instances on one machine can each hold one and still hear
 // the others: this is what lets two copies of a game on the same PC find each other.
@@ -75,15 +79,16 @@ const u16 default_discovery_port_first = 55789;
 const u16 default_discovery_port_last = 55798;
 
 // How often we announce ourselves, and how long a silent peer stays in the mesh. The first
-// advertisement goes out immediately, so discovery does not wait out an interval; the timeout is
-// several intervals so a single lost datagram never drops a live peer.
+// advertisement goes out immediately, so discovery does not wait out an interval; 30s timeout
+// prevents map-load stalls (UE5 loading screens can freeze EOS_Platform_Tick for 10-20s) from
+// dropping live peers mid-join!
 const std::chrono::milliseconds advertise_interval(2000);
-const std::chrono::milliseconds peer_timeout(10000);
+const std::chrono::milliseconds peer_timeout(30000);
 
 // How long we keep trying to reach a peer that answered our game, and how long a peer has to finish
 // proving who it is before we stop holding a socket open for it.
-const std::chrono::milliseconds dial_timeout(5000);
-const std::chrono::milliseconds handshake_timeout(5000);
+const std::chrono::milliseconds dial_timeout(8000);
+const std::chrono::milliseconds handshake_timeout(10000);
 
 // A peer that will not take its bytes eventually has to go: if it lets this much pile up it is not
 // keeping up with us, and buffering more would only postpone the same conclusion while growing
@@ -120,7 +125,103 @@ u64 read_be64(const u8* data) {
 
 net_config::net_config()
     : discovery_port_first(default_discovery_port_first),
-      discovery_port_last(default_discovery_port_last) {
+      discovery_port_last(default_discovery_port_last),
+      mesh_port(0),
+      disable_broadcast(false) {
+}
+
+bool parse_direct_peer_spec(const std::string& spec, u32& out_ip, u16& out_port) {
+    if (spec.empty()) {
+        return false;
+    }
+    std::string host = spec;
+    u16 port = 0;
+    const std::size_t colon = spec.find(':');
+    if (colon != std::string::npos) {
+        if (spec.find(':', colon + 1) != std::string::npos) {
+            return false; // IPv6 not supported in IPv4 socket layer
+        }
+        host = spec.substr(0, colon);
+        const std::string port_str = spec.substr(colon + 1);
+        if (port_str.empty() || port_str.size() > 5) {
+            return false;
+        }
+        u32 p = 0;
+        for (std::size_t i = 0; i < port_str.size(); i++) {
+            if (port_str[i] < '0' || port_str[i] > '9') {
+                return false;
+            }
+            p = p * 10u + static_cast<u32>(port_str[i] - '0');
+        }
+        if (p == 0 || p > 65535u) {
+            return false;
+        }
+        port = static_cast<u16>(p);
+    }
+
+    // Parse dotted IPv4 address a.b.c.d into host-order u32.
+    u32 octets[4] = {0, 0, 0, 0};
+    std::size_t idx = 0;
+    for (int part = 0; part < 4; part++) {
+        if (idx >= host.size() || host[idx] < '0' || host[idx] > '9') {
+            return false;
+        }
+        u32 val = 0;
+        int digits = 0;
+        while (idx < host.size() && host[idx] >= '0' && host[idx] <= '9') {
+            val = val * 10u + static_cast<u32>(host[idx] - '0');
+            idx++;
+            digits++;
+            if (digits > 3 || val > 255u) {
+                return false;
+            }
+        }
+        octets[part] = val;
+        if (part < 3) {
+            if (idx >= host.size() || host[idx] != '.') {
+                return false;
+            }
+            idx++;
+        }
+    }
+    if (idx != host.size()) {
+        return false;
+    }
+    out_ip = (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3];
+    out_port = port;
+    return true;
+}
+
+std::string format_ipv4(u32 ip) {
+    char buf[32];
+    const unsigned a = (ip >> 24) & 0xffu;
+    const unsigned b = (ip >> 16) & 0xffu;
+    const unsigned c = (ip >> 8) & 0xffu;
+    const unsigned d = ip & 0xffu;
+    std::string out;
+    const unsigned parts[4] = {a, b, c, d};
+    for (int i = 0; i < 4; i++) {
+        if (i > 0) {
+            out += '.';
+        }
+        unsigned v = parts[i];
+        int len = 0;
+        if (v == 0) {
+            buf[len++] = '0';
+        } else {
+            char rev[4];
+            int r = 0;
+            while (v > 0) {
+                rev[r++] = static_cast<char>('0' + (v % 10));
+                v /= 10;
+            }
+            while (r > 0) {
+                buf[len++] = rev[--r];
+            }
+        }
+        out.append(buf, static_cast<std::size_t>(len));
+    }
+    return out;
 }
 
 message_router::message_router()
@@ -160,6 +261,53 @@ std::string message_router::id_of_key(const u8* public_key) const {
 
 void message_router::set_config(const net_config& config) {
     config_ = config;
+    direct_peers_.clear();
+    for (std::size_t i = 0; i < config_.direct_peers.size(); i++) {
+        add_direct_peer(config_.direct_peers[i]);
+    }
+}
+
+bool message_router::add_direct_peer(const std::string& spec) {
+    u32 ip = 0;
+    u16 port = 0;
+    if (!parse_direct_peer_spec(spec, ip, port)) {
+        return false;
+    }
+    for (std::size_t i = 0; i < direct_peers_.size(); i++) {
+        if (direct_peers_[i].target.ip == ip && direct_peers_[i].target.port == port) {
+            direct_peers_[i].last_attempt = std::chrono::steady_clock::time_point();
+            return true;
+        }
+    }
+    direct_peer_entry entry;
+    entry.spec = spec;
+    entry.target = endpoint(ip, port);
+    entry.last_attempt = std::chrono::steady_clock::time_point();
+    direct_peers_.push_back(entry);
+    return true;
+}
+
+bool message_router::remove_direct_peer(const std::string& spec) {
+    u32 ip = 0;
+    u16 port = 0;
+    const bool parsed = parse_direct_peer_spec(spec, ip, port);
+    for (std::size_t i = 0; i < direct_peers_.size(); i++) {
+        if (direct_peers_[i].spec == spec ||
+            (parsed && direct_peers_[i].target.ip == ip && direct_peers_[i].target.port == port)) {
+            direct_peers_.erase(direct_peers_.begin() + i);
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<std::string> message_router::direct_peers() const {
+    std::vector<std::string> out;
+    out.reserve(direct_peers_.size());
+    for (std::size_t i = 0; i < direct_peers_.size(); i++) {
+        out.push_back(direct_peers_[i].spec);
+    }
+    return out;
 }
 
 bool message_router::open_discovery() {
@@ -190,9 +338,25 @@ bool message_router::open_mesh() {
     if (!mesh_.set_reuseaddr(true)) {
         return false;
     }
-    // The mesh port is ephemeral; peers learn it from our advertisement rather than guessing.
-    if (!mesh_.bind(endpoint(ip_any, 0))) {
-        return false;
+    // Bind fixed mesh_port when configured (trying a small span if co-hosted on the same machine),
+    // otherwise fall back to an ephemeral port.
+    bool bound = false;
+    if (config_.mesh_port != 0) {
+        for (u32 offset = 0; offset < 16; offset++) {
+            const u32 candidate = static_cast<u32>(config_.mesh_port) + offset;
+            if (candidate > 65535u) {
+                break;
+            }
+            if (mesh_.bind(endpoint(ip_any, static_cast<u16>(candidate)))) {
+                bound = true;
+                break;
+            }
+        }
+    }
+    if (!bound) {
+        if (!mesh_.bind(endpoint(ip_any, 0))) {
+            return false;
+        }
     }
     endpoint local;
     if (!mesh_.local_endpoint(local)) {
@@ -508,15 +672,27 @@ void message_router::advertise() {
     datagram.push_back(datagram_discovery);
     datagram.insert(datagram.end(), writer.data().begin(), writer.data().end());
 
-    std::vector<u32> targets = config_.broadcast_addresses;
-    if (targets.empty()) {
-        targets = broadcast_addresses();
+    if (!config_.disable_broadcast) {
+        std::vector<u32> targets = config_.broadcast_addresses;
+        if (targets.empty()) {
+            targets = broadcast_addresses();
+        }
+        // Reach every slot on every attached network, since we do not know which one a peer holds.
+        for (std::size_t i = 0; i < targets.size(); i++) {
+            for (u32 port = config_.discovery_port_first; port <= config_.discovery_port_last; port++) {
+                udp_.send_to(datagram.data(), datagram.size(),
+                             endpoint(targets[i], static_cast<u16>(port)));
+            }
+        }
     }
-    // Reach every slot on every attached network, since we do not know which one a peer holds.
-    for (std::size_t i = 0; i < targets.size(); i++) {
-        for (u32 port = config_.discovery_port_first; port <= config_.discovery_port_last; port++) {
-            udp_.send_to(datagram.data(), datagram.size(),
-                         endpoint(targets[i], static_cast<u16>(port)));
+
+    // Unicast discovery hints to configured direct peers that did not specify an explicit TCP port.
+    for (std::size_t i = 0; i < direct_peers_.size(); i++) {
+        if (direct_peers_[i].target.port == 0) {
+            for (u32 port = config_.discovery_port_first; port <= config_.discovery_port_last; port++) {
+                udp_.send_to(datagram.data(), datagram.size(),
+                             endpoint(direct_peers_[i].target.ip, static_cast<u16>(port)));
+            }
         }
     }
 
@@ -528,6 +704,15 @@ void message_router::advertise() {
 }
 
 bool message_router::send_datagram(const std::string& peer_id, const std::vector<u8>& payload) {
+    return send_sealed_datagram(datagram_p2p, peer_id, payload);
+}
+
+bool message_router::send_rtc_datagram(const std::string& peer_id, const std::vector<u8>& payload) {
+    return send_sealed_datagram(datagram_rtc, peer_id, payload);
+}
+
+bool message_router::send_sealed_datagram(u8 kind, const std::string& peer_id,
+                                          const std::vector<u8>& payload) {
     if (!running_) {
         return false;
     }
@@ -543,7 +728,7 @@ bool message_router::send_datagram(const std::string& peer_id, const std::vector
 
     std::vector<u8> datagram;
     datagram.reserve(datagram_header_len + sealed.size());
-    datagram.push_back(datagram_p2p);
+    datagram.push_back(kind);
     u8 header[12];
     write_be32(header, it->second.channel->udp_send_tag());
     write_be64(header + 4, seq);
@@ -560,7 +745,7 @@ bool message_router::send_datagram(const std::string& peer_id, const std::vector
     return true;
 }
 
-void message_router::handle_datagram(const u8* data, std::size_t len) {
+void message_router::handle_datagram(u8 kind, const u8* data, std::size_t len) {
     if (len < datagram_header_len + aead_tag_len) {
         return;
     }
@@ -592,7 +777,8 @@ void message_router::handle_datagram(const u8* data, std::size_t len) {
     // From here it is the same message the mesh would have carried. Who it is from is the key that
     // opened it, never anything inside it.
     net_envelope msg;
-    msg.type_tag = static_cast<u16>(message_type::p2p_data);
+    msg.type_tag = static_cast<u16>(
+        kind == datagram_rtc ? message_type::rtc_audio_frame : message_type::p2p_data);
     msg.source_id = it->first;
     msg.dest_id = product_user_id_;
     msg.game_id = game_id_;
@@ -647,13 +833,13 @@ void message_router::finish_dialing() {
 
     std::map<std::string, dialing_peer>::iterator it = dialing_.begin();
     for (; it != dialing_.end(); ++it) {
-        // Offering the address again is how a non-blocking connect reports itself finished: once
-        // it lands, the socket answers that it is already connected.
-        const bool ok = it->second.connection.connect(it->second.address);
-        const sock_error error = it->second.connection.last_error();
-        if (ok && (error == sock_error::none || error == sock_error::is_connected)) {
+        // Use select(wfds/efds) + SO_ERROR rather than re-calling connect(), because Winsock
+        // returns WSAEINVAL on a second connect() call while the handshake is still in flight
+        // over higher-latency VPN links like n2n!
+        const int state = it->second.connection.poll_connect();
+        if (state > 0) {
             done.push_back(it->first);
-        } else if (!ok && error != sock_error::would_block && error != sock_error::in_progress) {
+        } else if (state < 0) {
             failed.push_back(it->first);
             failure_reasons.push_back("dial_failed");
         } else if (now - it->second.started_at > dial_timeout) {
@@ -673,14 +859,18 @@ void message_router::finish_dialing() {
         dialing_.erase(entry);
 
         // The connection is up, and now the peer has to say who it is. We speak first: the dialer
-        // is the Noise initiator.
+        // is the Noise initiator. For direct-IP dials we do not know the remote id ahead of time
+        // (key starts with "direct:"), so expected_id stays empty and any authenticated peer key
+        // for this title is adopted.
         handshaking_peer shaking;
         shaking.connection = std::move(connection);
         shaking.channel.reset(new peer_channel(true, static_priv_, static_pub_, prologue_));
-        shaking.expected_id = done[i];
+        if (done[i].compare(0, std::strlen(direct_dial_prefix), direct_dial_prefix) != 0) {
+            shaking.expected_id = done[i];
+        }
         shaking.remote = address;
         shaking.started_at = now;
-        net_reason("handshake", done[i], "initiator_started", false);
+        net_reason("handshake", shaking.expected_id, "initiator_started", false);
 
         std::vector<u8> opening;
         if (!shaking.channel->open(opening)) {
@@ -1056,11 +1246,84 @@ void message_router::drain_peers() {
     }
 }
 
+bool message_router::is_peer_at_ip(u32 ip) const {
+    std::map<std::string, peer>::const_iterator it = peers_.begin();
+    for (; it != peers_.end(); ++it) {
+        if (it->second.datagram_addr.ip == ip) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool message_router::start_direct_dial(const endpoint& addr) {
+    if (addr.port == 0) {
+        return false;
+    }
+    // Avoid dialing ourselves on loopback + our own mesh_port.
+    if (addr.ip == ip_loopback && addr.port == mesh_port_) {
+        return false;
+    }
+    const std::string key = std::string(direct_dial_prefix) + format_ipv4(addr.ip) + ":" +
+                            std::to_string(static_cast<unsigned>(addr.port));
+    if (dialing_.find(key) != dialing_.end()) {
+        return true;
+    }
+    for (std::size_t i = 0; i < handshaking_.size(); i++) {
+        if (handshaking_[i].remote.ip == addr.ip && handshaking_[i].remote.port == addr.port) {
+            return true;
+        }
+    }
+    socket connection;
+    if (!connection.open_tcp() || !connection.set_nonblocking(true)) {
+        return false;
+    }
+    dialing_peer dial;
+    dial.address = addr;
+    dial.started_at = std::chrono::steady_clock::now();
+    dial.connection = std::move(connection);
+    if (!dial.connection.connect(dial.address)) {
+        return false;
+    }
+    dialing_[key] = std::move(dial);
+    return true;
+}
+
+void message_router::poll_direct_peers() {
+    if (direct_peers_.empty()) {
+        return;
+    }
+    const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+    for (std::size_t i = 0; i < direct_peers_.size(); i++) {
+        direct_peer_entry& entry = direct_peers_[i];
+        if (entry.target.port == 0) {
+            continue; // handled via unicast discovery in advertise()
+        }
+        if (entry.last_attempt != std::chrono::steady_clock::time_point() &&
+            now - entry.last_attempt < direct_retry_interval) {
+            continue;
+        }
+        // Skip redialing non-loopback targets we are already connected to at that IP.
+        // Loopback targets may host multiple local instances on distinct ports, so check
+        // whether we already have an established peer only for non-loopback or when port matches.
+        if (entry.target.ip != ip_loopback && is_peer_at_ip(entry.target.ip)) {
+            entry.last_attempt = now;
+            continue;
+        }
+        // For loopback, skip if already connected to at least one loopback peer and no pending dial.
+        // (Multiple co-hosted instances on loopback can still be dialed by distinct ports;
+        // adopt_peer safely deduplicates by proved key.)
+        entry.last_attempt = now;
+        start_direct_dial(entry.target);
+    }
+}
+
 void message_router::cb_run_frame() {
     if (!running_) {
         return;
     }
     advertise();
+    poll_direct_peers();
     accept_peers();
     finish_dialing();
     drain_datagrams();
@@ -1122,10 +1385,10 @@ void message_router::drain_datagrams() {
             continue;
         }
 
-        // A sealed datagram is P2P gameplay data, and the key that opens it is the only thing that
-        // says who sent it.
-        if (temp[0] == datagram_p2p) {
-            handle_datagram(temp, len);
+        // A sealed datagram is P2P gameplay data or RTC voice audio, and the key that opens it is
+        // the only thing that says who sent it.
+        if (temp[0] == datagram_p2p || temp[0] == datagram_rtc) {
+            handle_datagram(temp[0], temp, len);
             continue;
         }
         if (temp[0] != datagram_discovery) {
